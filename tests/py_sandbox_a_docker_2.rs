@@ -932,6 +932,71 @@ async fn resume_reattaches_to_a_live_container_and_keeps_the_persisted_readiness
     }
 }
 
+/// Python: `test_docker_resume_rejects_elevated_or_uninspectable_existing_container`. A live
+/// container that runs privileged, carries an added capability, or has no readable host
+/// configuration is never reattached: nothing runs in it and the state is left as it was.
+#[tokio::test]
+async fn resume_refuses_an_elevated_or_uninspectable_container() {
+    for (case, host_config) in [
+        ("missing-inspection", None),
+        (
+            "privileged",
+            Some(serde_json::json!({"Privileged": true, "CapAdd": null})),
+        ),
+        (
+            "legacy-mount-capability",
+            Some(serde_json::json!({"Privileged": false, "CapAdd": ["SYS_ADMIN"]})),
+        ),
+    ] {
+        let runner = FakeDocker::scripted(move |argv| {
+            if argv.first().map(String::as_str) == Some("container") {
+                let mut document: serde_json::Value = serde_json::from_str(&inspect_document(
+                    serde_json::json!([]),
+                    serde_json::json!({}),
+                    serde_json::json!({}),
+                ))
+                .expect("inspect json");
+                let container = &mut document[0];
+                match &host_config {
+                    None => {
+                        container
+                            .as_object_mut()
+                            .expect("inspect object")
+                            .remove("HostConfig");
+                    }
+                    Some(config) => container["HostConfig"] = config.clone(),
+                }
+                return Ok(out(&document.to_string()));
+            }
+            Ok(default_response(argv))
+        });
+        let client = DockerSandboxClient::new().with_runner(runner.clone());
+        let manifest = Manifest::new().with_root("/workspace");
+        let state = SandboxSessionState::new("docker", "sess-1", "/workspace", &manifest)
+            .with_provider_id(Some("container".to_string()))
+            .with_workspace_root_ready(true);
+
+        let error = client
+            .resume(&state, manifest)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{case}: resume must be refused"));
+        assert!(
+            error.message.contains("create a fresh sandbox session"),
+            "{case}: {error}"
+        );
+        let joined = runner.joined();
+        assert!(
+            !joined
+                .iter()
+                .any(|call| call.starts_with("exec ") || call.starts_with("create ")),
+            "{case}: {joined:?}"
+        );
+        assert_eq!(state.provider_id.as_deref(), Some("container"), "{case}");
+        assert!(state.workspace_root_ready, "{case}");
+    }
+}
+
 /// Python: `test_docker_resume_resets_workspace_readiness_when_container_is_recreated` and
 /// `test_docker_resume_forwards_persisted_labels_when_recreating_container`. A container that
 /// is gone is replaced, the replacement is created with the persisted labels and ports, and the

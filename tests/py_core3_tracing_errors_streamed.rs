@@ -158,7 +158,7 @@ async fn test_tool_call_error() {
     let result = streamed_result(&agent, "first_test").await.expect("run");
     assert_eq!(
         tool_output_texts(&result.new_items),
-        ["An error occurred while running the tool. Please try again."]
+        ["An error occurred while running the tool."]
     );
 
     assert_eq!(
@@ -182,7 +182,7 @@ async fn test_tool_call_error() {
                         "data": {
                             "name": "foo",
                             "input": "bad_json",
-                            "output": "An error occurred while running the tool. Please try again.",
+                            "output": "An error occurred while running the tool.",
                         },
                     },
                     {"type": "generation"},

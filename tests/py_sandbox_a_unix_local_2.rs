@@ -65,6 +65,7 @@ fn update_op(path: &str, diff: &str, move_to: Option<&str>) -> ApplyPatchOperati
         path: path.to_string(),
         diff: Some(diff.to_string()),
         move_to: move_to.map(str::to_string),
+        call_id: None,
     }
 }
 
@@ -74,6 +75,7 @@ fn delete_op(path: &str) -> ApplyPatchOperation {
         path: path.to_string(),
         diff: None,
         move_to: None,
+        call_id: None,
     }
 }
 
@@ -83,6 +85,7 @@ fn create_op(path: &str, diff: &str) -> ApplyPatchOperation {
         path: path.to_string(),
         diff: Some(diff.to_string()),
         move_to: None,
+        call_id: None,
     }
 }
 
@@ -1089,4 +1092,103 @@ async fn non_recursive_rm_removes_an_empty_directory_and_refuses_a_populated_one
         std::fs::read(dir.path().join("full").join("kept")).expect("the file survives"),
         b"kept"
     );
+}
+
+/// Run `body` with the process umask at `0o022`, so a staged copy that is not created private
+/// would be world-readable.
+async fn with_umask_022<F: std::future::Future<Output = ()>>(body: F) {
+    let _guard = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the umask is process-wide; every test in this binary that changes it holds the
+    // lock, and it is restored before the lock is released.
+    let previous = unsafe { libc::umask(0o022) };
+    body.await;
+    // SAFETY: as above.
+    unsafe { libc::umask(previous) };
+}
+
+fn mode(path: &Path) -> u32 {
+    std::fs::metadata(path).expect("stat").permissions().mode() & 0o777
+}
+
+fn stages(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .expect("list")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".apply_patch-"))
+        .collect()
+}
+
+/// Python: `test_alias_move_failure_keeps_owner_only_content_private`. Two hard links are one
+/// file, so the move is staged; once the stage replaces the destination the two names part, the
+/// move is refused, and neither name nor any leftover stage exposes the private content.
+#[tokio::test]
+async fn an_alias_move_stages_private_content_privately() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let source = dir.path().join("source.txt");
+    let destination = dir.path().join("destination.txt");
+    std::fs::write(&source, "invented private text\nold\n").expect("write source");
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    std::fs::hard_link(&source, &destination).expect("hard link");
+
+    with_umask_022(async {
+        let error = SandboxEditor::new(session(dir.path(), &[]))
+            .update_file(&update_op(
+                "source.txt",
+                "@@\n invented private text\n-old\n+new\n",
+                Some("destination.txt"),
+            ))
+            .await
+            .expect_err("the names stop being one file");
+        assert!(
+            error
+                .to_string()
+                .contains("no longer identify the same file"),
+            "{error}"
+        );
+    })
+    .await;
+
+    assert_eq!(
+        std::fs::read_to_string(&source).expect("read source"),
+        "invented private text\nold\n"
+    );
+    assert_eq!(mode(&source), 0o600);
+    assert_eq!(mode(&destination), 0o600);
+    assert!(stages(dir.path()).is_empty(), "{:?}", stages(dir.path()));
+}
+
+/// Python: `test_real_parent_alias_update_preserves_protection_and_normal_creation`. A move
+/// through a directory alias keeps the file private, and an ordinary create still follows the
+/// umask.
+#[tokio::test]
+async fn a_move_through_a_directory_alias_keeps_the_file_private() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).expect("create real");
+    symlink(&real, dir.path().join("alias"));
+    let source = real.join("notes.txt");
+    std::fs::write(&source, "old\n").expect("write notes");
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    with_umask_022(async {
+        let editor = SandboxEditor::new(session(dir.path(), &[]));
+        editor
+            .update_file(&update_op(
+                "real/notes.txt",
+                "@@\n-old\n+new\n",
+                Some("alias/notes.txt"),
+            ))
+            .await
+            .expect("a move through the alias");
+        editor
+            .create_file(&create_op("ordinary.txt", "+ordinary\n"))
+            .await
+            .expect("an ordinary create");
+    })
+    .await;
+
+    assert_eq!(std::fs::read_to_string(&source).expect("read"), "new\n");
+    assert_eq!(mode(&source), 0o600);
+    assert_eq!(mode(&dir.path().join("ordinary.txt")), 0o644);
+    assert!(stages(&real).is_empty(), "{:?}", stages(&real));
 }

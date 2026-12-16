@@ -6,4 +6,4 @@ pub mod openai_tts;
 
 pub use openai_model_provider::{DEFAULT_STT_MODEL, DEFAULT_TTS_MODEL, OpenAIVoiceModelProvider};
 pub use openai_stt::{OpenAISTTModel, OpenAISTTTranscriptionSession, VoiceWebSocketOptions};
-pub use openai_tts::{DEFAULT_VOICE, OpenAITTSModel};
+pub use openai_tts::{DEFAULT_VOICE, OpenAITTSModel, REALTIME_TTS_MODEL};

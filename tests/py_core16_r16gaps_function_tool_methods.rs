@@ -88,3 +88,40 @@ async fn an_associated_function_becomes_a_tool() {
     let output = invoke(&tool, r#"{"a": 3, "b": 4.5}"#).await;
     assert_eq!(output, ToolOutput::Text("3/4.5".into()));
 }
+
+/// Python: `test_deeply_nested_arguments_report_a_model_behavior_error`. Arguments nested past
+/// the decoder's depth limit are invalid model output, not a crash.
+#[tokio::test]
+async fn deeply_nested_arguments_report_a_model_behavior_error() {
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    struct Node {
+        #[allow(dead_code)]
+        child: Option<Box<Node>>,
+    }
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    struct Args {
+        #[allow(dead_code)]
+        node: Node,
+    }
+    let tool = FunctionTool::new("operation", "Nested input.", |_c, _a: Args| async move {
+        Ok("ok".to_string())
+    })
+    .without_failure_error_function();
+    let arguments = format!(
+        r#"{{"node":{}null{}"#,
+        r#"{"child":"#.repeat(300),
+        "}".repeat(301)
+    );
+    let mut call = FunctionCall::new(tool.name.clone(), arguments.clone());
+    call.call_id = "call".into();
+    let ctx = ToolContext::from_call(RunContext::new(()), "agent", &call);
+    let error = tool.invoke(ctx, arguments).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            openai_agents_sdk::AgentsError::ModelBehaviorError { .. }
+        ),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("Invalid JSON input"), "{error}");
+}

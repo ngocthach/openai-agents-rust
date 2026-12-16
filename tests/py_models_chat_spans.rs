@@ -303,7 +303,13 @@ async fn stream_span_is_recorded_for_a_consumer_that_stops_at_the_terminal_event
             assert_eq!(u["input_tokens"], n(7));
             assert_eq!(u["output_tokens"], n(5));
             assert_eq!(u["total_tokens"], n(12));
-            assert_eq!(u["input_tokens_details"]["cached_tokens"], n(2));
+            let details = json!({"cached_tokens": n(2), "cache_write_tokens": 0,
+                                 "cache_write_tokens_details": null});
+            assert_eq!(u["input_tokens_details"], details);
+            if with_usage {
+                let reported = &completed["response"]["usage"]["input_tokens_details"];
+                assert_eq!(*reported, details);
+            }
             assert_eq!(u["output_tokens_details"]["reasoning_tokens"], n(3));
             if tracing == ModelTracing::Enabled {
                 assert_eq!(span["span_data"]["output"], completed["response"]["output"]);

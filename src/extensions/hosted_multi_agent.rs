@@ -734,6 +734,15 @@ impl OpenAIHostedMultiAgentModel {
 
 #[async_trait]
 impl Model for OpenAIHostedMultiAgentModel {
+    /// The Responses rule: a prompt that owns the model owns its default settings too.
+    fn request_settings(
+        &self,
+        settings: crate::model_settings::ModelSettings,
+        context: &crate::models::RequestSettingsContext<'_>,
+    ) -> crate::model_settings::ModelSettings {
+        self.inner.request_settings(settings, context)
+    }
+
     async fn get_response(&self, request: ModelRequest) -> Result<ModelResponse> {
         let preserve = request.model_settings.preserve_raw_usage.unwrap_or(false);
         let mut stream = self.stream_response(request).await?;

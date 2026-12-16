@@ -1,7 +1,7 @@
 //! The `codex_tool` function tool. Mirrors
 //! `agents.extensions.experimental.codex.codex_tool`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -168,6 +168,11 @@ pub struct CodexToolOptions<C> {
     pub include_sensitive_span_data: bool,
     /// Reuse a single Codex thread across tool calls.
     pub persist_session: bool,
+    /// Local images the model may attach, by the reference it uses as a `local_image` path:
+    /// `{"diagram": "/app/diagram.png"}`. Any other `local_image` input is rejected. Codex
+    /// reads the files with host permissions, so only grant absolute paths (without commas,
+    /// which the CLI treats as separators) whose contents and location you control.
+    pub image_attachments: BTreeMap<String, String>,
     on_stream: Option<OnStreamFn>,
     thread_id_store: Option<ThreadIdStore<C>>,
 }
@@ -190,6 +195,7 @@ impl<C> Default for CodexToolOptions<C> {
             span_data_max_chars: Some(DEFAULT_SPAN_DATA_MAX_CHARS),
             include_sensitive_span_data: true,
             persist_session: false,
+            image_attachments: BTreeMap::new(),
             on_stream: None,
             thread_id_store: None,
         }
@@ -302,6 +308,19 @@ impl<C> CodexToolOptions<C> {
         self
     }
 
+    /// Grant the local images the model may attach; see [`CodexToolOptions::image_attachments`].
+    pub fn with_image_attachments<K, V>(mut self, grants: impl IntoIterator<Item = (K, V)>) -> Self
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.image_attachments = grants
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        self
+    }
+
     /// Observe every Codex event of every turn.
     pub fn with_on_stream<F, Fut>(mut self, f: F) -> Self
     where
@@ -351,7 +370,7 @@ pub fn codex_tool_params_schema(include_thread_id: bool) -> Value {
                     },
                     "path": {
                         "anyOf": [{"type": "string"}, {"type": "null"}],
-                        "description": "Path of a local image; required for local_image inputs."
+                        "description": "For local_image, use an image reference provided by the application."
                     }
                 },
                 "required": ["type", "text", "path"]
@@ -402,6 +421,15 @@ pub fn codex_tool<C: Send + Sync + 'static>(
         .clone()
         .unwrap_or_else(|| codex_tool_params_schema(include_thread_id));
 
+    if options
+        .image_attachments
+        .values()
+        .any(|path| !std::path::Path::new(path).is_absolute() || path.contains(','))
+    {
+        return Err(AgentsError::user(
+            "Image attachment grants must use absolute host paths without commas.",
+        ));
+    }
     let codex = match options.codex {
         Some(codex) => codex,
         None => {
@@ -438,6 +466,7 @@ pub fn codex_tool<C: Send + Sync + 'static>(
         on_stream: options.on_stream,
         thread_id_store: options.thread_id_store,
         custom_params_schema,
+        image_attachments: options.image_attachments,
     });
 
     let mut tool = FunctionTool::new_raw(
@@ -467,6 +496,8 @@ struct ToolConfig<C> {
     thread_id_store: Option<ThreadIdStore<C>>,
     /// The caller-provided parameters schema, which arguments are validated against.
     custom_params_schema: Option<Value>,
+    /// The granted local images, by the reference the model uses.
+    image_attachments: BTreeMap<String, String>,
 }
 
 fn resolve_tool_name(configured: Option<&str>) -> Result<String> {
@@ -617,9 +648,12 @@ fn check_object_against_schema(value: &Value, schema: &Value, label: &str) -> Re
 ///
 /// `custom_schema` is the caller-supplied parameters schema, if any. Without one the default
 /// schema's `additionalProperties: false` is enforced directly.
+/// Parse the tool arguments. A `local_image` path is a reference that `image_attachments` must
+/// grant; the input carries the granted host path.
 fn parse_tool_input(
     arguments: &str,
     custom_schema: Option<&Value>,
+    image_attachments: &BTreeMap<String, String>,
 ) -> Result<(Vec<UserInput>, Option<String>)> {
     let text = if arguments.trim().is_empty() {
         "{}"
@@ -668,7 +702,14 @@ fn parse_tool_input(
                         "\"text\" is not allowed when type is \"local_image\".",
                     ));
                 }
-                inputs.push(UserInput::LocalImage { path });
+                let Some(granted) = image_attachments.get(&path) else {
+                    return Err(AgentsError::model_behavior(
+                        "Image attachment is not authorized.",
+                    ));
+                };
+                inputs.push(UserInput::LocalImage {
+                    path: granted.clone(),
+                });
             }
             other => {
                 return Err(invalid_input(format!(
@@ -706,8 +747,11 @@ async fn invoke<C: Send + Sync + 'static>(
     ctx: ToolContext<C>,
     arguments: String,
 ) -> Result<ToolOutput> {
-    let (inputs, call_thread_id) =
-        parse_tool_input(&arguments, config.custom_params_schema.as_ref())?;
+    let (inputs, call_thread_id) = parse_tool_input(
+        &arguments,
+        config.custom_params_schema.as_ref(),
+        &config.image_attachments,
+    )?;
     let call_thread_id = call_thread_id
         .or_else(|| {
             config
@@ -1057,6 +1101,7 @@ mod tests {
             on_stream: None,
             thread_id_store: None,
             custom_params_schema: None,
+            image_attachments: BTreeMap::new(),
         }
     }
 
@@ -1111,18 +1156,49 @@ mod tests {
 
     #[test]
     fn parses_tool_input() {
+        let grants = BTreeMap::from([("diagram".to_string(), "/app/diagram.png".to_string())]);
         let (inputs, thread_id) = parse_tool_input(
             r#"{"inputs":[{"type":"text","text":" fix it ","path":""},
-                          {"type":"local_image","path":" /a.png ","text":null}],
+                          {"type":"local_image","path":" diagram ","text":null}],
                 "thread_id":" thread-1 "}"#,
             None,
+            &grants,
         )
         .unwrap();
         assert_eq!(
             inputs,
-            vec![UserInput::text("fix it"), UserInput::local_image("/a.png"),]
+            vec![
+                UserInput::text("fix it"),
+                UserInput::local_image("/app/diagram.png"),
+            ]
         );
         assert_eq!(thread_id.as_deref(), Some("thread-1"));
+    }
+
+    #[test]
+    fn local_images_need_a_grant() {
+        let grants = BTreeMap::from([("diagram".to_string(), "/app/diagram.png".to_string())]);
+        for path in ["/app/diagram.png", "/etc/passwd", "other"] {
+            let arguments = json!({"inputs": [{"type": "local_image", "path": path}]});
+            let error = parse_tool_input(&arguments.to_string(), None, &grants).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Image attachment is not authorized.",
+                "{path}"
+            );
+        }
+        for grant in ["relative/diagram.png", "/app/a,b.png"] {
+            let error = codex_tool::<()>(
+                CodexToolOptions::new().with_image_attachments([("diagram", grant)]),
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("absolute host paths without commas"),
+                "{grant}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -1137,7 +1213,7 @@ mod tests {
             r#"{"inputs":[{"type":"video","path":"/a.mp4"}]}"#,
             r#"{"inputs":[{"type":"text","text":"hi"}],"extra":1}"#,
         ] {
-            let error = parse_tool_input(arguments, None).unwrap_err();
+            let error = parse_tool_input(arguments, None, &BTreeMap::new()).unwrap_err();
             assert!(
                 matches!(error, AgentsError::ModelBehaviorError { .. }),
                 "expected a model behavior error for {arguments}"
@@ -1155,6 +1231,7 @@ mod tests {
         let error = parse_tool_input(
             r#"{"inputs":[{"type":"text","text":"hi"}],"thread_id":"  "}"#,
             None,
+            &BTreeMap::new(),
         )
         .unwrap_err();
         assert_eq!(
@@ -1167,7 +1244,7 @@ mod tests {
             r#"{"inputs":[{"type":"text","text":"hi"}],"thread_id":null}"#,
             r#"{"inputs":[{"type":"text","text":"hi"}]}"#,
         ] {
-            let (_, thread_id) = parse_tool_input(arguments, None).unwrap();
+            let (_, thread_id) = parse_tool_input(arguments, None, &BTreeMap::new()).unwrap();
             assert_eq!(thread_id, None);
         }
     }
@@ -1196,35 +1273,36 @@ mod tests {
         });
         // Fields the custom schema declares are accepted, unlike with the default schema.
         let allowed = r#"{"inputs":[{"type":"text","text":"hi","note":"x"}]}"#;
-        assert!(parse_tool_input(allowed, None).is_err());
-        let (inputs, thread_id) = parse_tool_input(allowed, Some(&schema)).unwrap();
+        assert!(parse_tool_input(allowed, None, &BTreeMap::new()).is_err());
+        let (inputs, thread_id) =
+            parse_tool_input(allowed, Some(&schema), &BTreeMap::new()).unwrap();
         assert_eq!(inputs, vec![UserInput::text("hi")]);
         assert_eq!(thread_id, None);
 
         // `additionalProperties: false` and `required` are still enforced.
         let extra_top_level = r#"{"inputs":[{"type":"text","text":"hi"}],"extra":1}"#;
         assert!(
-            parse_tool_input(extra_top_level, Some(&schema))
+            parse_tool_input(extra_top_level, Some(&schema), &BTreeMap::new())
                 .unwrap_err()
                 .to_string()
                 .contains("unknown field \"extra\"")
         );
         let extra_item_field = r#"{"inputs":[{"type":"text","text":"hi","rogue":1}]}"#;
         assert!(
-            parse_tool_input(extra_item_field, Some(&schema))
+            parse_tool_input(extra_item_field, Some(&schema), &BTreeMap::new())
                 .unwrap_err()
                 .to_string()
                 .contains("unknown input field \"rogue\"")
         );
         let missing_required = r#"{"inputs":[{"type":"text"}]}"#;
         assert!(
-            parse_tool_input(missing_required, Some(&schema))
+            parse_tool_input(missing_required, Some(&schema), &BTreeMap::new())
                 .unwrap_err()
                 .to_string()
                 .contains("missing input field \"text\"")
         );
         assert!(
-            parse_tool_input("{}", Some(&schema))
+            parse_tool_input("{}", Some(&schema), &BTreeMap::new())
                 .unwrap_err()
                 .to_string()
                 .contains("missing field \"inputs\"")
@@ -1237,6 +1315,7 @@ mod tests {
         let (inputs, _) = parse_tool_input(
             r#"{"inputs":[{"type":"text","text":"hi","note":"x"}],"extra":1}"#,
             Some(&schema),
+            &BTreeMap::new(),
         )
         .unwrap();
         assert_eq!(inputs, vec![UserInput::text("hi")]);

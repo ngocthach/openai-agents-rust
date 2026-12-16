@@ -37,6 +37,7 @@ fn op(kind: ApplyPatchOperationType, path: &str, diff: Option<&str>) -> ApplyPat
         path: path.to_string(),
         diff: diff.map(str::to_string),
         move_to: None,
+        call_id: None,
     }
 }
 
@@ -349,6 +350,7 @@ async fn editor_scopes_paths_and_move_outputs_to_run_cwd() {
     let moved = editor
         .update_file(&ApplyPatchOperation {
             move_to: Some("archive/notes.txt".to_string()),
+            call_id: None,
             ..op(
                 ApplyPatchOperationType::UpdateFile,
                 "notes.txt",
@@ -528,6 +530,7 @@ async fn editor_removes_the_moved_source_as_the_bound_user() {
     let result = editor
         .update_file(&ApplyPatchOperation {
             move_to: Some("moved.txt".to_string()),
+            call_id: None,
             ..op(
                 ApplyPatchOperationType::UpdateFile,
                 "existing.txt",
@@ -561,6 +564,7 @@ async fn editor_move_to_the_same_path_does_not_remove_the_file() {
     editor
         .update_file(&ApplyPatchOperation {
             move_to: Some("existing.txt".to_string()),
+            call_id: None,
             ..op(
                 ApplyPatchOperationType::UpdateFile,
                 "existing.txt",

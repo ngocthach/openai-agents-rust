@@ -6,9 +6,11 @@
 //! control: it records the `Mcp-Session-Id` the server hands out
 //! ([`crate::mcp::MCPServer::session_id`]), it can skip the session-ending `DELETE`
 //! (`terminate_on_close`), and it can treat a rejected `notifications/initialized` as success
-//! (`ignore_initialized_notification_failure`).
+//! (`ignore_initialized_notification_failure`). With session renewal it also notices the 404
+//! that tells a client its server-issued session expired.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use reqwest::header::{HeaderName, HeaderValue};
@@ -27,6 +29,8 @@ pub(crate) struct ObservedHttpClient {
     session_id: Arc<Mutex<Option<String>>>,
     terminate_on_close: bool,
     ignore_initialized_notification_failure: bool,
+    /// Set when a request sent with the server-issued session id is answered with HTTP 404.
+    expired: Option<Arc<AtomicBool>>,
 }
 
 impl ObservedHttpClient {
@@ -41,6 +45,45 @@ impl ObservedHttpClient {
             session_id,
             terminate_on_close,
             ignore_initialized_notification_failure,
+            expired: None,
+        }
+    }
+
+    /// Flag `expired` when the server reports that the session it issued is gone.
+    pub(crate) fn with_expiry_flag(mut self, expired: Arc<AtomicBool>) -> Self {
+        self.expired = Some(expired);
+        self
+    }
+
+    /// Port of the 404 branch of `_observe_session`: only a request (not a notification or the
+    /// `initialize` handshake) that carried the id this server issued expires the session.
+    fn note_failure(
+        &self,
+        message: &ClientJsonRpcMessage,
+        session_id: Option<&Arc<str>>,
+        error: &StreamableHttpError<reqwest::Error>,
+    ) {
+        let Some(expired) = &self.expired else {
+            return;
+        };
+        if !matches!(error, StreamableHttpError::SessionExpired) {
+            return;
+        }
+        let issued = self.session_id.lock().ok().and_then(|slot| slot.clone());
+        let Some(sent) = session_id else {
+            return;
+        };
+        if issued.as_deref() != Some(&**sent) {
+            return;
+        }
+        let payload = serde_json::to_value(message).unwrap_or_default();
+        let is_request = payload.get("id").is_some()
+            && payload
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|method| method != "initialize");
+        if is_request {
+            expired.store(true, Ordering::SeqCst);
         }
     }
 
@@ -76,6 +119,29 @@ impl ObservedHttpClient {
     }
 }
 
+/// A fixed description of a failed POST for a warning: its HTTP status, a lost connection, a
+/// timeout, or a bare failure. Never the error's own text, which can carry the request URL and
+/// the credentials in it. Port of `_log_transport_warning`.
+fn transport_diagnostic(error: &StreamableHttpError<reqwest::Error>) -> String {
+    let status = match error {
+        StreamableHttpError::HttpStatus(status) => Some(status.status),
+        StreamableHttpError::Client(cause) => cause.status().map(|status| status.as_u16()),
+        other => super::http_status_in(&other.to_string()),
+    };
+    if let Some(code) = status {
+        return format!("HTTP error {code}");
+    }
+    match error {
+        StreamableHttpError::Client(cause) if cause.is_connect() => {
+            "Connection lost. The server may have disconnected.".to_string()
+        }
+        StreamableHttpError::Client(cause) if cause.is_timeout() => {
+            "Connection timeout.".to_string()
+        }
+        _ => "Request failed.".to_string(),
+    }
+}
+
 impl StreamableHttpClient for ObservedHttpClient {
     type Error = reqwest::Error;
 
@@ -88,18 +154,24 @@ impl StreamableHttpClient for ObservedHttpClient {
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
         let ignorable = self.is_ignorable_initialized(&message);
-        match self
+        let sent = self
+            .expired
+            .is_some()
+            .then(|| (message.clone(), session_id.clone()));
+        let result = self
             .inner
             .post_message(uri, message, session_id, auth_header, custom_headers)
-            .await
-        {
+            .await;
+        if let (Err(e), Some((message, session_id))) = (&result, &sent) {
+            self.note_failure(message, session_id.as_ref(), e);
+        }
+        match result {
             Ok(response) => Ok(self.observe(response)),
             Err(e) if ignorable => {
-                crate::logger::log_tool_action_warning(
-                    "Ignoring failed MCP initialized notification",
-                    &crate::error::AgentsError::other(super::logging::redact_credentials(
-                        &e.to_string(),
-                    )),
+                log::warn!(
+                    target: crate::logger::LOG_TARGET,
+                    "Ignoring failed MCP initialized notification: {}",
+                    transport_diagnostic(&e)
                 );
                 Ok(StreamableHttpPostResponse::Accepted)
             }
@@ -117,7 +189,11 @@ impl StreamableHttpClient for ObservedHttpClient {
         max_sse_event_size: usize,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
         let ignorable = self.is_ignorable_initialized(&message);
-        match self
+        let sent = self
+            .expired
+            .is_some()
+            .then(|| (message.clone(), session_id.clone()));
+        let result = self
             .inner
             .post_message_with_max_sse_event_size(
                 uri,
@@ -127,15 +203,17 @@ impl StreamableHttpClient for ObservedHttpClient {
                 custom_headers,
                 max_sse_event_size,
             )
-            .await
-        {
+            .await;
+        if let (Err(e), Some((message, session_id))) = (&result, &sent) {
+            self.note_failure(message, session_id.as_ref(), e);
+        }
+        match result {
             Ok(response) => Ok(self.observe(response)),
             Err(e) if ignorable => {
-                crate::logger::log_tool_action_warning(
-                    "Ignoring failed MCP initialized notification",
-                    &crate::error::AgentsError::other(super::logging::redact_credentials(
-                        &e.to_string(),
-                    )),
+                log::warn!(
+                    target: crate::logger::LOG_TARGET,
+                    "Ignoring failed MCP initialized notification: {}",
+                    transport_diagnostic(&e)
                 );
                 Ok(StreamableHttpPostResponse::Accepted)
             }

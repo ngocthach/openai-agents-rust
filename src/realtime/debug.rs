@@ -73,24 +73,18 @@ mod tests {
         // "on" unless the variables say otherwise.
         assert_eq!(
             dont_log_model_data(),
-            crate::debug::env_flag("OPENAI_AGENTS_DONT_LOG_MODEL_DATA", true)
+            crate::debug::should_redact("OPENAI_AGENTS_DONT_LOG_MODEL_DATA")
         );
         assert_eq!(
             dont_log_tool_data(),
-            crate::debug::env_flag("OPENAI_AGENTS_DONT_LOG_TOOL_DATA", true)
+            crate::debug::should_redact("OPENAI_AGENTS_DONT_LOG_TOOL_DATA")
         );
     }
 
     #[test]
-    fn env_flag_accepts_one_and_true() {
-        // `env_flag` only reads, so an absent variable exercises the default.
-        assert!(crate::debug::env_flag(
-            "OPENAI_AGENTS_REALTIME_FLAG_THAT_IS_NOT_SET",
-            true
-        ));
-        assert!(!crate::debug::env_flag(
-            "OPENAI_AGENTS_REALTIME_FLAG_THAT_IS_NOT_SET",
-            false
+    fn an_unset_variable_keeps_redaction_on() {
+        assert!(crate::debug::should_redact(
+            "OPENAI_AGENTS_REALTIME_FLAG_THAT_IS_NOT_SET"
         ));
     }
 }

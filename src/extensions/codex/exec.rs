@@ -323,26 +323,17 @@ impl CodexExec {
         });
 
         let Some(mut stdin) = child.stdin.take() else {
-            let _ = child.start_kill();
+            abandon(child, stderr_task).await;
             return Err(AgentsError::other("Codex subprocess has no stdin"));
         };
-        // A process that exits before reading the prompt closes the pipe; the exit status below
-        // is the useful error in that case.
-        if let Err(e) = stdin.write_all(args.input.as_bytes()).await
-            && e.kind() != std::io::ErrorKind::BrokenPipe
-        {
-            let _ = child.start_kill();
-            return Err(AgentsError::Io(e));
-        }
-        let _ = stdin.shutdown().await;
-        drop(stdin);
-
         let Some(stdout) = child.stdout.take() else {
-            let _ = child.start_kill();
+            abandon(child, stderr_task).await;
             return Err(AgentsError::other("Codex subprocess has no stdout"));
         };
 
-        let state = StreamState {
+        // The stream state owns the process from here: if the prompt write fails or this future
+        // is dropped mid-write, the process is stopped and its pipes closed by that one owner.
+        let mut state = StreamState {
             child,
             reader: LineReader {
                 reader: BufReader::new(stdout),
@@ -352,7 +343,23 @@ impl CodexExec {
             cancel: args.cancel.clone(),
             idle_timeout: args.idle_timeout,
             done: false,
+            windows_batch: is_batch_wrapper(&self.executable_path, cfg!(windows)),
         };
+        // A process that exits before reading the prompt closes the pipe; the exit status read
+        // by the stream is the useful error in that case.
+        if let Err(e) = stdin.write_all(args.input.as_bytes()).await
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            drop(stdin);
+            state.stop().await;
+            if let Some(task) = state.stderr_task.take() {
+                task.abort();
+            }
+            let _ = state.child.wait().await;
+            return Err(AgentsError::Io(e));
+        }
+        let _ = stdin.shutdown().await;
+        drop(stdin);
         Ok(futures::stream::unfold(state, next_line).boxed())
     }
 }
@@ -426,6 +433,15 @@ impl<R: tokio::io::AsyncRead + Unpin> LineReader<R> {
     }
 }
 
+/// Stop a process the caller will not read, stop reading its stderr and reap it.
+async fn abandon(mut child: Child, stderr_task: Option<JoinHandle<Vec<u8>>>) {
+    if let Some(task) = stderr_task {
+        task.abort();
+    }
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+}
+
 struct StreamState {
     child: Child,
     reader: LineReader<ChildStdout>,
@@ -433,6 +449,77 @@ struct StreamState {
     cancel: Option<CancellationToken>,
     idle_timeout: Option<Duration>,
     done: bool,
+    /// Codex runs under a Windows `.cmd`/`.bat` wrapper: stopping it means stopping the tree.
+    windows_batch: bool,
+}
+
+impl StreamState {
+    /// Stop the Codex process. Killing a Windows batch wrapper leaves Codex, its child, running,
+    /// so `taskkill /T /F` stops the whole tree first, while the launcher still holds the PID.
+    async fn stop(&mut self) {
+        if self.windows_batch
+            && matches!(self.child.try_wait(), Ok(None))
+            && let Some(pid) = self.child.id()
+            && let Ok(mut killer) = Command::new(taskkill_path())
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+            && tokio::time::timeout(TASKKILL_TIMEOUT, killer.wait())
+                .await
+                .is_err()
+        {
+            let _ = killer.kill().await;
+        }
+        let _ = self.child.start_kill();
+    }
+}
+
+impl Drop for StreamState {
+    fn drop(&mut self) {
+        // A descendant can keep the stderr pipe open after the CLI exits; stop reading it so an
+        // abandoned turn does not wait for that pipe to close.
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
+        // A dropped stream cannot wait, so it only starts the tree stop; `kill_on_drop` then
+        // stops the launcher.
+        if self.windows_batch
+            && matches!(self.child.try_wait(), Ok(None))
+            && let Some(pid) = self.child.id()
+        {
+            let _ = std::process::Command::new(taskkill_path())
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+    }
+}
+
+/// How long a turn waits for `taskkill` before stopping the launcher directly.
+const TASKKILL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The absolute path of `taskkill.exe`: Windows searches the working directory before
+/// `System32`, so a bare name could run a planted executable.
+fn taskkill_path() -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    std::path::Path::new(&root)
+        .join("System32")
+        .join("taskkill.exe")
+}
+
+/// True when `executable_path` is a Windows batch wrapper, which runs Codex as a child of
+/// `cmd.exe` rather than as the spawned process.
+fn is_batch_wrapper(executable_path: &str, windows: bool) -> bool {
+    windows
+        && std::path::Path::new(executable_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
 }
 
 enum ReadOutcome {
@@ -499,7 +586,7 @@ async fn next_line(mut state: StreamState) -> Option<(Result<String>, StreamStat
         ReadOutcome::Cancelled => {
             // Python terminates the subprocess, so the turn ends with its non-zero exit status.
             state.done = true;
-            let _ = state.child.start_kill();
+            state.stop().await;
             let error = exit_error(&mut state)
                 .await
                 .unwrap_or_else(|| AgentsError::other("Codex exec was cancelled."));
@@ -510,7 +597,7 @@ async fn next_line(mut state: StreamState) -> Option<(Result<String>, StreamStat
             if let Some(token) = &state.cancel {
                 token.cancel();
             }
-            let _ = state.child.start_kill();
+            state.stop().await;
             let timeout = state.idle_timeout.unwrap_or_default();
             let message = format!("Codex stream idle for {} seconds.", timeout.as_secs_f64());
             Some((Err(AgentsError::other(message)), state))
@@ -555,6 +642,26 @@ async fn exit_error(state: &mut StreamState) -> Option<AgentsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_windows_batch_wrapper_is_stopped_as_a_tree() {
+        for path in [r"C:\tools\codex.cmd", r"C:\tools\CODEX.BAT", "codex.Cmd"] {
+            assert!(is_batch_wrapper(path, true), "{path}");
+            assert!(!is_batch_wrapper(path, false), "{path}");
+        }
+        for path in [
+            r"C:\tools\codex.exe",
+            "/usr/local/bin/codex",
+            "codex",
+            "codex.cmd.exe",
+        ] {
+            assert!(!is_batch_wrapper(path, true), "{path}");
+        }
+        assert!(
+            taskkill_path().ends_with("System32/taskkill.exe")
+                || taskkill_path().ends_with(r"System32\taskkill.exe")
+        );
+    }
 
     #[test]
     fn builds_minimal_args() {

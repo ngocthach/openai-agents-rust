@@ -1522,10 +1522,9 @@ fn log_redaction_overrides_beat_the_environment() {
     let from_env = !matches!(
         std::env::var("OPENAI_AGENTS_DONT_LOG_MODEL_DATA")
             .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
+            .to_lowercase()
             .as_str(),
-        "0" | "false" | "no"
+        "0" | "false"
     );
     assert_eq!(dont_log_model_data(), from_env);
 
@@ -2281,7 +2280,7 @@ async fn websocket_model_speaks_the_ga_protocol_against_a_mock_server() {
     assert_eq!(session["audio"]["input"]["format"]["type"], "audio/pcm");
     assert_eq!(
         session["audio"]["input"]["transcription"]["model"],
-        "gpt-4o-mini-transcribe"
+        "gpt-live-transcribe"
     );
     assert_eq!(
         session["audio"]["input"]["turn_detection"]["type"],

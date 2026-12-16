@@ -28,6 +28,7 @@ fn op(kind: ApplyPatchOperationType, path: &str, diff: Option<&str>) -> ApplyPat
         path: path.to_string(),
         diff: diff.map(str::to_string),
         move_to: None,
+        call_id: None,
     }
 }
 
@@ -42,6 +43,7 @@ fn create(path: &str, diff: &str) -> ApplyPatchOperation {
 fn moving(path: &str, diff: &str, move_to: &str) -> ApplyPatchOperation {
     ApplyPatchOperation {
         move_to: Some(move_to.to_string()),
+        call_id: None,
         ..update(path, diff)
     }
 }

@@ -214,6 +214,13 @@ pub trait WorkerFs {
     fn open_account_file(&self, _path: &str) -> Result<Option<Box<dyn BufRead>>, WorkerError> {
         Err(io::Error::from(io::ErrorKind::Unsupported).into())
     }
+
+    /// Run `work` with this process allowed at most `seconds` more CPU time, then lift the
+    /// bound again. Exceeding it ends the process (`SIGXCPU`), which the service reports as a
+    /// lost worker. The default runs `work` unbounded.
+    fn with_cpu_budget<T>(&self, _seconds: u64, work: impl FnOnce() -> T) -> io::Result<T> {
+        Ok(work())
+    }
 }
 
 /// `realpath("/" + path.lstrip("/"), strict=True)`.
@@ -681,17 +688,25 @@ fn handle_request<F: WorkerFs>(
         }
         ("inspect", true) => {
             let bound = bindings.as_ref().expect("checked above");
-            bound.validate(fs)?;
-            if let Some(alias) = request.get("workspace_root").and_then(Value::as_str)
-                && Some(&canonical(fs, alias)?) != bound.paths.first()
-            {
-                return Err(WorkerError::value("workspace_alias_changed"));
-            }
             let path = request
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or_else(|| WorkerError::value("invalid_worker_operation"))?;
-            let (selected, is_directory) = selected_path(fs, path)?;
+            let max_cpu_seconds = request
+                .get("max_cpu_seconds")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| WorkerError::value("invalid_worker_operation"))?;
+            // Resolving the path is bounded like the removal itself: Python runs it in a
+            // CPU-limited child, and the crate cannot fork.
+            let (selected, is_directory) = fs.with_cpu_budget(max_cpu_seconds, || {
+                bound.validate(fs)?;
+                if let Some(alias) = request.get("workspace_root").and_then(Value::as_str)
+                    && Some(&canonical(fs, alias)?) != bound.paths.first()
+                {
+                    return Err(WorkerError::value("workspace_alias_changed"));
+                }
+                selected_path(fs, path)
+            })??;
             Ok(Handled::Respond(
                 json!({"ok": true, "path": selected, "is_directory": is_directory}),
             ))
@@ -773,6 +788,27 @@ fn dir_fd<'a>(parent: Option<&'a rustix::fd::OwnedFd>) -> rustix::fd::BorrowedFd
 
 impl WorkerFs for HostFs {
     type Fd = rustix::fd::OwnedFd;
+
+    #[cfg(unix)]
+    fn with_cpu_budget<T>(&self, seconds: u64, work: impl FnOnce() -> T) -> io::Result<T> {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+        let used = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+        let used = u64::try_from(used.tv_sec).unwrap_or(0) + u64::from(used.tv_nsec > 0);
+        let previous = getrlimit(Resource::Cpu);
+        // Only the soft limit moves, so the worker can lift it again afterwards.
+        let soft = used.saturating_add(seconds);
+        let soft = previous.maximum.map_or(soft, |hard| soft.min(hard));
+        setrlimit(
+            Resource::Cpu,
+            Rlimit {
+                current: Some(soft),
+                maximum: previous.maximum,
+            },
+        )?;
+        let outcome = work();
+        setrlimit(Resource::Cpu, previous)?;
+        Ok(outcome)
+    }
 
     fn canonical(&self, path: &str) -> io::Result<String> {
         std::fs::canonicalize(path)?
@@ -1044,5 +1080,24 @@ pub fn worker_main(args: &[String]) -> i32 {
             }
             None => i32::from(serve(&fs, &mut input, &mut output).is_err()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HostFs, WorkerFs};
+    use rustix::process::{Resource, getrlimit};
+
+    #[test]
+    fn inspection_work_runs_under_a_lifted_cpu_budget() {
+        let before = getrlimit(Resource::Cpu);
+        let during = HostFs::new()
+            .with_cpu_budget(30, || getrlimit(Resource::Cpu))
+            .unwrap();
+        let soft = during.current.expect("a soft CPU limit during the work");
+        // The budget counts from the CPU time already used.
+        assert!((30..=30 + 3600).contains(&soft), "{soft}");
+        assert_eq!(during.maximum, before.maximum);
+        assert_eq!(getrlimit(Resource::Cpu), before);
     }
 }

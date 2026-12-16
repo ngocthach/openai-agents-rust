@@ -261,7 +261,7 @@ async fn auto_mode_uses_input_when_the_response_was_not_stored() {
         .unwrap();
 
     let body = captured.lock().unwrap()[0].body.clone();
-    assert_eq!(body["model"], json!("gpt-4.1"));
+    assert_eq!(body["model"], json!("gpt-6-luna"));
     assert!(body.get("previous_response_id").is_none());
     assert_eq!(body["input"].as_array().map(Vec::len), Some(2));
 }

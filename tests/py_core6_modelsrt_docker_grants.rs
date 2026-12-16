@@ -172,13 +172,13 @@ fn storage_mounts() -> Vec<(&'static str, Mount)> {
 }
 
 #[tokio::test]
-async fn a_read_only_host_grant_with_privileged_storage_is_refused_before_side_effects() {
+async fn in_container_storage_is_refused_before_side_effects() {
+    // Docker never grants the privileges an in-container mount helper needs, so every such
+    // mount is refused before Docker is touched, with or without a host grant beside it.
     for (kind, storage) in storage_mounts() {
         let runner = FakeDocker::new();
         let client = DockerSandboxClient::new().with_runner(runner.clone());
-        let manifest = Manifest::new()
-            .with_entry("data", Entry::mount(storage))
-            .with_extra_path_grant(host_grant("/mnt/shared-data", "/host/shared-data", true));
+        let manifest = Manifest::new().with_entry("data", Entry::mount(storage));
 
         let error = client
             .create(Some(manifest.clone()))
@@ -186,7 +186,12 @@ async fn a_read_only_host_grant_with_privileged_storage_is_refused_before_side_e
             .err()
             .unwrap_or_else(|| panic!("{kind}: create must be refused"));
         assert_eq!(error.code, ErrorCode::MountConfigInvalid, "{kind}: {error}");
-        assert!(error.message.contains("SYS_ADMIN"), "{kind}: {error}");
+        assert!(
+            error
+                .message
+                .contains("Docker does not support in-container storage mounts"),
+            "{kind}: {error}"
+        );
         assert!(runner.calls().is_empty(), "{kind}: {:?}", runner.joined());
 
         let state = SandboxSessionState::new("docker", "sess-1", "/workspace", &manifest)
@@ -198,7 +203,12 @@ async fn a_read_only_host_grant_with_privileged_storage_is_refused_before_side_e
             .err()
             .unwrap_or_else(|| panic!("{kind}: resume must be refused"));
         assert_eq!(error.code, ErrorCode::MountConfigInvalid, "{kind}: {error}");
-        assert!(error.message.contains("SYS_ADMIN"), "{kind}: {error}");
+        assert!(
+            error
+                .message
+                .contains("Docker does not support in-container storage mounts"),
+            "{kind}: {error}"
+        );
         assert!(runner.calls().is_empty(), "{kind}: {:?}", runner.joined());
         assert_eq!(
             state.provider_id.as_deref(),

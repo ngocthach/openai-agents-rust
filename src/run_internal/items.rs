@@ -201,17 +201,43 @@ fn is_retained_program_owned_item(
 /// does not replay stale calls, together with the reasoning items tied to them.
 /// Port of `drop_orphan_function_calls`.
 pub(crate) fn drop_orphan_function_calls(items: Vec<InputItem>) -> Vec<InputItem> {
-    drop_orphan_function_calls_in(items, None, None)
+    drop_orphan_function_calls_in(items, None, None, false)
+}
+
+/// [`drop_orphan_function_calls`] for input the caller committed (a resumed state's original
+/// input): an external async call still waiting for its output stays. Port of
+/// `normalize_resumed_input`.
+pub(crate) fn drop_orphan_function_calls_keeping_async(items: Vec<InputItem>) -> Vec<InputItem> {
+    drop_orphan_function_calls_in(items, None, None, true)
+}
+
+/// Whether `item` is an external async function or custom call that may still be waiting for
+/// its output. Responses treats an omitted or null status as completed for these.
+fn is_pending_async_call(item: &Value) -> bool {
+    matches!(
+        item.get("type").and_then(Value::as_str),
+        Some("function_call" | "custom_tool_call")
+    ) && item.get("async") == Some(&Value::Bool(true))
+        && item
+            .get("status")
+            .is_none_or(|s| s.is_null() || s == "completed")
+        && item
+            .get("call_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
 }
 
 /// [`drop_orphan_function_calls`] restricted to the stored-history positions in
 /// `pruning_indexes` (items elsewhere are caller input and stay verbatim). When
 /// `output_pruning_indexes` names unambiguous stored history, tool outputs whose call is no
 /// longer present after pruning, such as one a session limit cut off, are dropped too.
+/// `preserve_pending_async_calls` keeps external async calls still waiting for their output;
+/// only committed history (a session read, a resumed original input) may set it.
 pub(crate) fn drop_orphan_function_calls_in(
     items: Vec<InputItem>,
     pruning_indexes: Option<&HashSet<usize>>,
     output_pruning_indexes: Option<&HashSet<usize>>,
+    preserve_pending_async_calls: bool,
 ) -> Vec<InputItem> {
     let completed = completed_call_ids(&items);
     let in_scope = |index: usize| pruning_indexes.is_none_or(|set| set.contains(&index));
@@ -295,6 +321,9 @@ pub(crate) fn drop_orphan_function_calls_in(
                 .get("status")
                 .is_none_or(|s| s.is_null() || s == "in_progress")
         {
+            continue;
+        }
+        if preserve_pending_async_calls && is_pending_async_call(&item.0) {
             continue;
         }
         match call_id {
@@ -522,7 +551,7 @@ pub(crate) fn completed_tool_step_items(
         inputs.push(InputItem(v));
     }
     let scope: HashSet<usize> = (offset..inputs.len()).collect();
-    let kept: HashSet<usize> = drop_orphan_function_calls_in(inputs, None, Some(&scope))
+    let kept: HashSet<usize> = drop_orphan_function_calls_in(inputs, None, Some(&scope), false)
         .iter()
         .filter_map(|i| i.0.get(MARKER).and_then(Value::as_u64))
         .map(|i| i as usize)
@@ -610,6 +639,44 @@ mod tests {
         assert_eq!(kept.len(), 2);
         assert_eq!(kept[0].0["name"], "b", "latest value at earliest anchor");
         assert_eq!(kept[1].0["role"], "user");
+    }
+
+    /// Python: `test_latest_deduplication_keeps_mixed_message_and_tool_order`. Calls and
+    /// reasoning keep their first position with the latest value; an output moves to its latest
+    /// position; messages without an identity stay where they are.
+    #[test]
+    fn preferring_latest_keeps_mixed_message_and_tool_order() {
+        let user = json!({"role": "user", "content": "before"});
+        let followup = json!({"role": "user", "content": "after"});
+        let call =
+            json!({"type": "function_call", "call_id": "c", "name": "lookup", "arguments": "{}"});
+        let mut latest_call = call.clone();
+        latest_call["arguments"] = json!(r#"{"x":1}"#);
+        let reasoning = json!({"type": "reasoning", "id": "r", "summary": []});
+        let mut latest_reasoning = reasoning.clone();
+        latest_reasoning["summary"] = json!([{"type": "summary_text", "text": "latest"}]);
+        let output = json!({"type": "function_call_output", "call_id": "c", "output": "old"});
+        let mut latest_output = output.clone();
+        latest_output["output"] = json!("new");
+        let items = [
+            &user,
+            &call,
+            &reasoning,
+            &output,
+            &followup,
+            &latest_call,
+            &latest_reasoning,
+            &latest_output,
+        ]
+        .map(|value| item(value.clone()));
+        let kept: Vec<Value> = deduplicate_input_items_preferring_latest(items.to_vec())
+            .into_iter()
+            .map(|item| item.0)
+            .collect();
+        assert_eq!(
+            kept,
+            [user, latest_call, latest_reasoning, followup, latest_output]
+        );
     }
 
     #[test]

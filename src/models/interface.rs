@@ -145,6 +145,19 @@ pub trait Model: Send + Sync + fmt::Debug {
         None
     }
 
+    /// Adjust the request settings once the runner has resolved every explicit override.
+    ///
+    /// `context.implicit_fields` names the settings fields (`"reasoning"`, `"verbosity"`) the
+    /// runner filled in from the model's defaults rather than from the caller; a model drops
+    /// those its request would conflict with. The default keeps the settings as they are.
+    fn request_settings(
+        &self,
+        settings: ModelSettings,
+        _context: &RequestSettingsContext<'_>,
+    ) -> ModelSettings {
+        settings
+    }
+
     /// Default settings for this model, or `None` to keep the agent's settings.
     fn default_model_settings(&self) -> Option<ModelSettings> {
         self.model_name()
@@ -211,4 +224,16 @@ pub trait ModelProvider: Send + Sync + fmt::Debug {
     fn is_run_owned(&self) -> bool {
         false
     }
+}
+
+/// What [`Model::request_settings`] knows about the request being prepared.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct RequestSettingsContext<'a> {
+    /// The agent's prompt template, if any.
+    pub prompt: Option<&'a Prompt>,
+    /// Whether the request offers tools or handoffs.
+    pub has_tools: bool,
+    /// The settings fields filled in from the model's defaults, not set by the caller.
+    pub implicit_fields: &'a [&'static str],
 }

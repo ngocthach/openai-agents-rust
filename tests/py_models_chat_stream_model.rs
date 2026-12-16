@@ -333,7 +333,8 @@ fn stream_response_forwards_agent_model_settings() {
     assert_eq!(body["top_p"], 1.0);
     assert_eq!(body["frequency_penalty"], 0.0);
     assert_eq!(body["presence_penalty"], 0.0);
-    assert_eq!(body["max_tokens"], 64);
+    assert_eq!(body["max_completion_tokens"], 64);
+    assert!(body.get("max_tokens").is_none());
     assert_eq!(body["parallel_tool_calls"], false);
     assert_eq!(body["stream"], true);
     assert_eq!(body["stream_options"], json!({"include_usage": false}));
@@ -1257,4 +1258,247 @@ async fn clean_gemini_tool_call_id_removes_thought_suffix() {
         function_done(&events)[0]["item"]["call_id"],
         "call_123__thought__signature"
     );
+}
+
+/// Python: `test_stream_response_flushes_arguments_when_each_call_starts`: an indexed call that
+/// starts streaming late sends the arguments buffered before it started in its first delta.
+#[tokio::test]
+async fn stream_response_flushes_arguments_when_each_call_starts() {
+    for (prefix, name_args) in [(r#"{"city":"#, r#""NY"#), (r#"{"city":"NY"#, "")] {
+        let deltas = [
+            tool_call(0, Some("weather"), None, prefix),
+            tool_call(1, None, Some("count"), r#"{"n":1}"#),
+            tool_call(1, Some("counter"), None, ""),
+            tool_call(0, None, Some("get_weather"), name_args),
+            tool_call(0, None, None, r#"C"}"#),
+        ];
+        let mut chunks: Vec<Value> = deltas
+            .into_iter()
+            .map(|tc| chunk(json!({"tool_calls": [tc]})))
+            .collect();
+        chunks.push(finish("tool_calls"));
+        let events = events_of(&plain(), chunks).await;
+        let indexed: Vec<(&str, u64)> = events
+            .iter()
+            .filter(|e| e.get("output_index").is_some())
+            .map(|e| {
+                (
+                    e["type"].as_str().unwrap(),
+                    e["output_index"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            indexed,
+            [
+                ("response.output_item.added", 1),
+                ("response.function_call_arguments.delta", 1),
+                ("response.output_item.added", 0),
+                ("response.function_call_arguments.delta", 0),
+                ("response.function_call_arguments.delta", 0),
+                ("response.output_item.done", 0),
+                ("response.output_item.done", 1),
+            ],
+            "{prefix}"
+        );
+        let deltas: Vec<(u64, &str)> = of_type(&events, "response.function_call_arguments.delta")
+            .into_iter()
+            .map(|e| {
+                (
+                    e["output_index"].as_u64().unwrap(),
+                    e["delta"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            deltas,
+            [(1, r#"{"n":1}"#), (0, r#"{"city":"NY"#), (0, r#"C"}"#)],
+            "{prefix}"
+        );
+        let done: Vec<(u64, &str, &str)> = function_done(&events)
+            .into_iter()
+            .map(|e| {
+                (
+                    e["output_index"].as_u64().unwrap(),
+                    e["item"]["call_id"].as_str().unwrap(),
+                    e["item"]["arguments"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            done,
+            [
+                (0, "weather", r#"{"city":"NYC"}"#),
+                (1, "counter", r#"{"n":1}"#)
+            ],
+            "{prefix}"
+        );
+    }
+}
+
+/// Python: `test_streamed_function_choice_named_like_a_hosted_tool`. The streamed response
+/// reports the request's selector: a function named like a hosted tool stays a function choice.
+#[tokio::test]
+async fn the_streamed_response_reports_the_requested_tool_choice() {
+    let cases: Vec<(Option<&str>, Value, Value)> = vec![
+        (
+            Some("web_search"),
+            json!({"type": "function", "function": {"name": "web_search"}}),
+            json!({"type": "function", "name": "web_search"}),
+        ),
+        (
+            Some("mcp"),
+            json!({"type": "function", "function": {"name": "mcp"}}),
+            json!({"type": "function", "name": "mcp"}),
+        ),
+        (
+            Some("file_search"),
+            json!({"type": "function", "function": {"name": "file_search"}}),
+            json!({"type": "function", "name": "file_search"}),
+        ),
+        (Some("required"), json!("required"), json!("required")),
+        (None, Value::Null, json!("auto")),
+    ];
+    for (choice, sent, reported) in cases {
+        let name = choice.filter(|c| *c != "required").unwrap_or("lookup");
+        let (base, captured) = serve_sse(
+            vec![vec![chunk(json!({"content": "done"})), finish("stop")]],
+            None,
+        )
+        .await;
+        let req = ModelRequest {
+            model_settings: ModelSettings {
+                tool_choice: choice.map(Into::into),
+                ..Default::default()
+            },
+            tools: vec![ToolSpec::Function(FunctionToolSpec {
+                name: name.into(),
+                description: "Look something up.".into(),
+                parameters: json!({"type": "object", "properties": {}}),
+                strict: true,
+                ..Default::default()
+            })],
+            ..request()
+        };
+        let (events, err) = collect(&model_at(&base), req).await;
+        assert!(err.is_none(), "{choice:?}: {err:?}");
+        let body = captured.lock().unwrap()[0].clone();
+        assert_eq!(
+            body.get("tool_choice").cloned().unwrap_or(Value::Null),
+            sent,
+            "{choice:?}"
+        );
+        let choices: Vec<&Value> = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e["type"].as_str(),
+                    Some("response.created" | "response.completed")
+                )
+            })
+            .map(|e| &e["response"]["tool_choice"])
+            .collect();
+        assert_eq!(choices, [&reported, &reported], "{choice:?}");
+    }
+}
+
+/// `(opted in, finish reason, refusal)` rows of Python's
+/// `test_content_filter_without_message_or_delta`; an empty refusal means none is synthesized.
+const FILTER_CASES: [(bool, &str, &str); 5] = [
+    (false, "content_filter: OTHER", ""),
+    (
+        true,
+        "content_filter",
+        "Response withheld by the provider's content filter.",
+    ),
+    (
+        true,
+        "content_filter: OTHER",
+        "Response withheld by the provider's content filter (OTHER).",
+    ),
+    (
+        true,
+        "content_filter: private\ntext",
+        "Response withheld by the provider's content filter.",
+    ),
+    (true, "content_filtered", ""),
+];
+
+/// A content-filter finish reason with no delta at all becomes a refusal when recognized, in
+/// both the plain and the buffered stream; only known block codes are echoed.
+#[tokio::test]
+async fn a_content_filter_finish_without_a_delta_becomes_a_refusal() {
+    for cfg in [plain(), buffered()] {
+        for (enabled, reason, expected) in FILTER_CASES {
+            let (base, _) = serve_sse(
+                vec![vec![
+                    chunk_with(vec![json!({"index": 0, "finish_reason": reason})], None),
+                    chunk_with(vec![], Some(usage(0, 14, 14))),
+                ]],
+                None,
+            )
+            .await;
+            let model = cfg
+                .build(&base)
+                .with_recognize_extended_content_filter(enabled);
+            let (events, err) = collect(&model, request()).await;
+            assert!(err.is_none(), "{reason:?}: {err:?}");
+            let deltas: Vec<&str> = of_type(&events, "response.refusal.delta")
+                .iter()
+                .map(|e| e["delta"].as_str().unwrap())
+                .collect();
+            let want: Vec<&str> = if expected.is_empty() {
+                vec![]
+            } else {
+                vec![expected]
+            };
+            assert_eq!(deltas, want, "buffered={} {reason:?}", cfg.buffered);
+            assert_eq!(
+                completed(&events)["response"]["usage"]["input_tokens"],
+                14,
+                "{reason:?}"
+            );
+        }
+    }
+}
+
+/// Python: `test_extended_content_filter_preserves_output` (stream). Text, a refusal or a
+/// tool call the provider did send is kept.
+#[tokio::test]
+async fn a_recognized_content_filter_keeps_streamed_output() {
+    let outputs = [
+        json!({"content": "partial"}),
+        json!({"refusal": "original refusal"}),
+        json!({"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+                               "function": {"name": "answer", "arguments": "{}"}}]}),
+    ];
+    for output in outputs {
+        let (base, _) = serve_sse(
+            vec![vec![
+                chunk(output.clone()),
+                chunk_with(
+                    vec![json!({"index": 0, "finish_reason": "content_filter: OTHER"})],
+                    None,
+                ),
+            ]],
+            None,
+        )
+        .await;
+        let model = buffered()
+            .build(&base)
+            .with_recognize_extended_content_filter(true);
+        let (events, err) = collect(&model, request()).await;
+        assert!(err.is_none(), "{output}: {err:?}");
+        let deltas: Vec<&Value> = of_type(&events, "response.refusal.delta");
+        assert!(
+            deltas.iter().all(|d| d["delta"] == "original refusal"),
+            "{output}: {deltas:?}"
+        );
+        let item = &completed(&events)["response"]["output"][0];
+        match output.as_object().unwrap().keys().next().unwrap().as_str() {
+            "content" => assert_eq!(item["content"][0]["text"], "partial"),
+            "refusal" => assert_eq!(item["content"][0]["refusal"], "original refusal"),
+            _ => assert_eq!(item["name"], "answer"),
+        }
+    }
 }

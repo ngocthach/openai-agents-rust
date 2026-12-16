@@ -454,7 +454,7 @@ async fn runner_emits_an_error_output_item_when_the_mcp_tool_raises() {
         );
         assert_eq!(
             outputs[0],
-            &json!("An error occurred while running the tool. Please try again.")
+            &json!("An error occurred while running the tool.")
         );
     }
 }

@@ -4,6 +4,9 @@
 //! Where Rust deliberately differs from Python, the test name says so
 //! (`rust_refuses_...`); see the parity report for the reasons.
 
+mod legacy_approval_snapshot;
+use legacy_approval_snapshot::encode_legacy_approval_defaults;
+
 use std::sync::{Arc, Mutex, OnceLock};
 
 use openai_agents_sdk::items::{FunctionCall, InputItem, RunItem, RunItemKind, ToolApprovalItem};
@@ -785,7 +788,8 @@ fn hosted_mcp_approval_round_trip_uses_typed_identity_records() {
             &json!({"type": "query", "tool_name": "lookup_account", "request_id": "request-a"}),
         ]
     );
-    assert_eq!(hosted[0]["decision"]["approved"], json!(true));
+    assert_eq!(hosted[0]["decision"]["approved"], json!(["request-a"]));
+    assert_eq!(hosted[0]["decision"]["default_decision"], json!(true));
     assert_eq!(hosted[0]["decision"]["rejected"], json!([]));
     assert_eq!(hosted[1]["decision"]["approved"], json!(["request-a"]));
     assert!(hosted[1]["decision"].get("invocations").is_none());
@@ -836,6 +840,7 @@ fn schema_1_13_ignores_typed_hosted_mcp_approval_records() {
     let mut state = make_state();
     state.approve(&hosted_request("request-a", json!("server-a")), true);
     let mut wire = state.to_json().unwrap();
+    encode_legacy_approval_defaults(&mut wire);
     wire["$schemaVersion"] = json!("1.13");
     wire["context"]["function_tool_approvals"] = json!([]);
     let restored = RunState::from_json(wire).unwrap();

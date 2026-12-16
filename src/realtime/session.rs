@@ -87,6 +87,18 @@ enum InvocationAdmission {
     ResendCachedOutput,
 }
 
+/// Output text waiting for a guardrail check, with what the check needs. Port of
+/// `_PendingOutputGuardrail`.
+struct PendingOutputGuardrail<C> {
+    text: String,
+    response_id: String,
+    agent: Arc<RealtimeAgent<C>>,
+    generation: Option<u64>,
+    is_audio_output: bool,
+    /// How many debounce thresholds `text` has crossed.
+    crossed: usize,
+}
+
 /// A tool output the session produced but could not deliver.
 ///
 /// The call already ran, so a retry must resend this output instead of running it again.
@@ -145,6 +157,9 @@ struct SessionState<C> {
     /// What every call id this session admitted was dispatched as, kept for the session's life so
     /// a later reuse of the id is recognized even after the call was answered.
     tool_invocation_routes: HashMap<String, InvocationIdentity>,
+    /// The policy-bound local MCP tool each such call was first made to. Keeping the tool keeps
+    /// its server alive, so a recipient is compared by identity.
+    mcp_recipients: HashMap<String, Arc<FunctionTool<C>>>,
     /// Call ids whose tool already ran, whether or not the output was delivered.
     executed_tool_calls: HashMap<String, InvocationIdentity>,
     /// Call ids whose output reached the model.
@@ -153,6 +168,9 @@ struct SessionState<C> {
     pending_tool_outputs: HashMap<String, PendingToolOutput<C>>,
     item_transcripts: HashMap<String, String>,
     item_guardrail_runs: HashMap<String, usize>,
+    /// Output text below the debounce threshold that no guardrail has checked yet, by item id.
+    /// It is checked when its response's turn ends.
+    pending_output_guardrails: HashMap<String, PendingOutputGuardrail<C>>,
     interrupted_response_ids: HashSet<String>,
     active_response_id: Option<String>,
     active_response_agent: Option<Arc<RealtimeAgent<C>>>,
@@ -297,11 +315,13 @@ impl<C: Send + Sync + 'static> RealtimeSession<C> {
                 pending_tool_calls: HashMap::new(),
                 active_tool_invocations: HashMap::new(),
                 tool_invocation_routes: HashMap::new(),
+                mcp_recipients: HashMap::new(),
                 executed_tool_calls: HashMap::new(),
                 committed_tool_calls: HashSet::new(),
                 pending_tool_outputs: HashMap::new(),
                 item_transcripts: HashMap::new(),
                 item_guardrail_runs: HashMap::new(),
+                pending_output_guardrails: HashMap::new(),
                 interrupted_response_ids: HashSet::new(),
                 active_response_id: None,
                 active_response_agent: None,
@@ -417,6 +437,7 @@ impl<C: Send + Sync + 'static> RealtimeSession<C> {
     /// that setting governs the transport event loop and this `Result` is the caller's only
     /// report of the failure.
     pub async fn approve_tool_call(&self, call_id: &str, always: bool) -> Result<()> {
+        self.inner.refuse_persistent_mcp_decision(call_id, always)?;
         let Some(pending) = self.inner.take_pending_and_reserve(call_id) else {
             return Ok(());
         };
@@ -440,6 +461,7 @@ impl<C: Send + Sync + 'static> RealtimeSession<C> {
         always: bool,
         rejection_message: Option<String>,
     ) -> Result<()> {
+        self.inner.refuse_persistent_mcp_decision(call_id, always)?;
         let Some(pending) = self.inner.take_pending_and_reserve(call_id) else {
             return Ok(());
         };
@@ -584,11 +606,13 @@ impl<C: Send + Sync + 'static> RealtimeSession<C> {
             state.pending_tool_calls.clear();
             state.active_tool_invocations.clear();
             state.tool_invocation_routes.clear();
+            state.mcp_recipients.clear();
             state.executed_tool_calls.clear();
             state.committed_tool_calls.clear();
             state.pending_tool_outputs.clear();
             state.item_transcripts.clear();
             state.item_guardrail_runs.clear();
+            state.pending_output_guardrails.clear();
             state.interrupted_response_ids.clear();
             state.guardrail_runs_by_response.clear();
             state.responses_awaiting_guardrail_cleanup.clear();
@@ -884,6 +908,42 @@ impl<C: Send + Sync + 'static> SessionInner<C> {
         });
     }
 
+    /// A local MCP tool bound to an agent's approval policy takes one decision per call; a
+    /// persistent one is refused and the call stays pending.
+    fn refuse_persistent_mcp_decision(&self, call_id: &str, always: bool) -> Result<()> {
+        let state = self.state.lock().expect("realtime session poisoned");
+        let protected = state
+            .pending_tool_calls
+            .get(call_id)
+            .is_some_and(|pending| pending.tool.mcp_approval_digest.is_some());
+        if always && protected {
+            return Err(AgentsError::user(crate::run_context::MCP_PER_CALL_DECISION));
+        }
+        Ok(())
+    }
+
+    /// Bind a call to the policy-bound local MCP tool it is made to. A call redelivered after
+    /// its tools changed must reach the recipient it was approved for: the same server and the
+    /// same tool definition.
+    fn bind_mcp_recipient(&self, call_id: &str, tool: &Arc<FunctionTool<C>>) -> Result<()> {
+        let mut state = self.state.lock().expect("realtime session poisoned");
+        match state.mcp_recipients.get(call_id) {
+            Some(original) if !original.same_mcp_recipient(tool) => Err(AgentsError::user(
+                "Cannot retry a local MCP tool call with a different recipient binding.",
+            )),
+            Some(_) => Ok(()),
+            None => {
+                if tool.mcp_approval_digest.is_some() {
+                    self.context.protect_mcp_call(call_id);
+                    state
+                        .mcp_recipients
+                        .insert(call_id.to_string(), tool.clone());
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Take a call awaiting approval and reserve its id in one step.
     ///
     /// Reserving under the same lock keeps a redelivered `function_call` from racing the decision:
@@ -1049,7 +1109,7 @@ impl<C: Send + Sync + 'static> SessionInner<C> {
                     let mut state = self.state.lock().expect("realtime session poisoned");
                     apply_assistant_transcript(&mut state.history, &item_id, &transcript);
                 }
-                self.spawn_output_guardrails(&item_id, &response_id, true);
+                self.spawn_output_guardrails(&item_id, &response_id, true, !delta.is_empty());
             }
             RealtimeModelEvent::OutputTextDelta {
                 item_id,
@@ -1065,7 +1125,7 @@ impl<C: Send + Sync + 'static> SessionInner<C> {
                         .or_default()
                         .push_str(&delta);
                 }
-                self.spawn_output_guardrails(&item_id, &response_id, false);
+                self.spawn_output_guardrails(&item_id, &response_id, false, !delta.is_empty());
             }
             RealtimeModelEvent::ItemUpdated { item } => {
                 let mut item = *item;
@@ -1131,6 +1191,33 @@ impl<C: Send + Sync + 'static> SessionInner<C> {
                 self.context.add_usage(&usage);
             }
             RealtimeModelEvent::TurnEnded { response_id } => {
+                // Check the output no debounced run covered before the turn state is cleared.
+                let unchecked: Vec<PendingOutputGuardrail<C>> = {
+                    let mut state = self.state.lock().expect("realtime session poisoned");
+                    match response_id
+                        .clone()
+                        .or_else(|| state.active_response_id.clone())
+                    {
+                        Some(ended) => {
+                            let items: Vec<String> = state
+                                .pending_output_guardrails
+                                .iter()
+                                .filter(|(_, pending)| pending.response_id == ended)
+                                .map(|(item_id, _)| item_id.clone())
+                                .collect();
+                            items
+                                .iter()
+                                .filter_map(|item_id| {
+                                    state.pending_output_guardrails.remove(item_id)
+                                })
+                                .collect()
+                        }
+                        None => Vec::new(),
+                    }
+                };
+                for pending in unchecked {
+                    self.spawn_guardrail_task(pending);
+                }
                 let (agent, ended_response_id) = {
                     let mut state = self.state.lock().expect("realtime session poisoned");
                     let ended_response_id = response_id
@@ -1378,6 +1465,7 @@ impl<C: Send + Sync + 'static> SessionInner<C> {
         }
 
         if let Some(tool) = enabled_tool {
+            self.bind_mcp_recipient(&call.call_id, &tool)?;
             let approval_item = approval_item(&agent.name, &tool.name, &call);
             let decision_for =
                 |ctx: &RunContext<C>| ctx.is_tool_approved(&agent.name, &tool.name, &call.call_id);
@@ -1548,6 +1636,7 @@ impl<C: Send + Sync + 'static> SessionInner<C> {
             agent: agent.clone(),
             tool: tool.clone(),
             arguments: call.arguments.clone(),
+            call_id: call.call_id.clone(),
             info: self.info(),
         });
         self.mark_executed(&call, InvocationRole::Function);
@@ -1683,6 +1772,7 @@ impl<C: Send + Sync + 'static> SessionInner<C> {
                 tool: tool.clone(),
                 arguments: call.arguments.clone(),
                 output: pending.output,
+                call_id: call.call_id.clone(),
                 info: self.info(),
             });
         }
@@ -1858,14 +1948,18 @@ impl<C: Send + Sync + 'static> SessionInner<C> {
     ///
     /// The run happens on its own task so a slow guardrail cannot stall delivery of the audio and
     /// transcript events queued behind it, which is what the Python SDK's background tasks buy.
+    ///
+    /// Text below the next threshold is held until the response's turn ends, so a short reply,
+    /// or the tail of a long one, is still checked.
     fn spawn_output_guardrails(
         self: &Arc<Self>,
         item_id: &str,
         response_id: &str,
         is_audio_output: bool,
+        has_delta: bool,
     ) {
         let threshold = self.debounce_text_length;
-        let (text, agent, generation) = {
+        let pending = {
             let mut state = self.state.lock().expect("realtime session poisoned");
             let Some(text) = state.item_transcripts.get(item_id).cloned() else {
                 return;
@@ -1875,27 +1969,54 @@ impl<C: Send + Sync + 'static> SessionInner<C> {
                 .get(item_id)
                 .copied()
                 .unwrap_or_default();
-            if text.chars().count() < (runs + 1) * threshold {
-                return;
-            }
-            let crossed = text.chars().count() / threshold;
-            state
-                .item_guardrail_runs
-                .insert(item_id.to_string(), crossed.max(runs + 1));
             let agent = state
                 .active_response_agent
                 .clone()
                 .unwrap_or_else(|| state.agent.clone());
-            let generation = state.active_output_response_generation;
-            *state
-                .guardrail_runs_by_response
-                .entry(response_id.to_string())
-                .or_default() += 1;
-            (text, agent, generation)
+            let pending = PendingOutputGuardrail {
+                crossed: text.chars().count() / threshold,
+                text,
+                response_id: response_id.to_string(),
+                agent,
+                generation: state.active_output_response_generation,
+                is_audio_output,
+            };
+            if pending.text.chars().count() < (runs + 1) * threshold {
+                if has_delta {
+                    state
+                        .pending_output_guardrails
+                        .insert(item_id.to_string(), pending);
+                }
+                return;
+            }
+            state.pending_output_guardrails.remove(item_id);
+            state
+                .item_guardrail_runs
+                .insert(item_id.to_string(), pending.crossed.max(runs + 1));
+            pending
         };
+        self.spawn_guardrail_task(pending);
+    }
 
+    /// Run the output guardrails on `pending` in a task of its own, counted against its
+    /// response. Port of `_enqueue_guardrail_task`.
+    fn spawn_guardrail_task(self: &Arc<Self>, pending: PendingOutputGuardrail<C>) {
+        let PendingOutputGuardrail {
+            text,
+            response_id,
+            agent,
+            generation,
+            is_audio_output,
+            ..
+        } = pending;
+        *self
+            .state
+            .lock()
+            .expect("realtime session poisoned")
+            .guardrail_runs_by_response
+            .entry(response_id.clone())
+            .or_default() += 1;
         let inner = self.clone();
-        let response_id = response_id.to_string();
         let task = tokio::spawn(async move {
             inner
                 .run_output_guardrails(&text, &response_id, &agent, generation, is_audio_output)

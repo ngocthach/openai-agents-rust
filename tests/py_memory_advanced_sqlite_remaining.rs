@@ -495,60 +495,70 @@ async fn a_legacy_empty_pop_leaves_the_database_unlocked() {
 
 #[tokio::test]
 async fn get_items_limit_skips_corrupt_newest_rows() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = db_path(&dir, "limit_corrupt");
-    let session = AdvancedSqliteSession::open("limit_corrupt_test", &path).unwrap();
-    session
-        .add_items(vec![user("valid 0"), assistant("valid 1"), user("valid 2")])
-        .await
-        .unwrap();
+    // Data that does not parse and a stored JSON `null` are both corrupt.
+    for message_data in ["not valid json {{{", "null"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = db_path(&dir, "limit_corrupt");
+        let session = AdvancedSqliteSession::open("limit_corrupt_test", &path).unwrap();
+        session
+            .add_items(vec![user("valid 0"), assistant("valid 1"), user("valid 2")])
+            .await
+            .unwrap();
 
-    // A corrupt newest row with the branch structure the join needs.
-    let conn = raw(&path);
-    conn.execute(
-        "INSERT INTO agent_messages (session_id, message_data) VALUES (?, ?)",
-        ["limit_corrupt_test", "not valid json {{{"],
-    )
-    .unwrap();
-    let message_id = conn.last_insert_rowid();
-    let next_sequence: i64 = conn
-        .query_row(
-            "SELECT COALESCE(MAX(sequence_number), 0) + 1 FROM message_structure
-             WHERE session_id = ? AND branch_id = ?",
-            ["limit_corrupt_test", "main"],
-            |r| r.get(0),
+        // A corrupt newest row with the branch structure the join needs.
+        let conn = raw(&path);
+        conn.execute(
+            "INSERT INTO agent_messages (session_id, message_data) VALUES (?, ?)",
+            ["limit_corrupt_test", message_data],
         )
         .unwrap();
-    conn.execute(
-        "INSERT INTO message_structure
-            (session_id, message_id, branch_id, sequence_number, message_type,
-             user_turn_number, branch_turn_number)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
-        rusqlite::params![
-            "limit_corrupt_test",
-            message_id,
-            "main",
-            next_sequence,
-            "user",
-            1,
-            1
-        ],
-    )
-    .unwrap();
+        let message_id = conn.last_insert_rowid();
+        let next_sequence: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(sequence_number), 0) + 1 FROM message_structure
+                 WHERE session_id = ? AND branch_id = ?",
+                ["limit_corrupt_test", "main"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO message_structure
+                (session_id, message_id, branch_id, sequence_number, message_type,
+                 user_turn_number, branch_turn_number)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            rusqlite::params![
+                "limit_corrupt_test",
+                message_id,
+                "main",
+                next_sequence,
+                "user",
+                1,
+                1
+            ],
+        )
+        .unwrap();
 
-    assert_eq!(
-        texts(&session.get_items(Some(2)).await.unwrap()),
-        vec!["valid 1", "valid 2"]
-    );
-    assert_eq!(
-        texts(
-            &session
-                .get_items_for_branch(Some(2), Some("main"))
-                .await
-                .unwrap()
-        ),
-        vec!["valid 1", "valid 2"]
-    );
+        assert_eq!(
+            texts(&session.get_items(Some(2)).await.unwrap()),
+            vec!["valid 1", "valid 2"],
+            "{message_data}"
+        );
+        assert_eq!(
+            texts(
+                &session
+                    .get_items_for_branch(Some(2), Some("main"))
+                    .await
+                    .unwrap()
+            ),
+            vec!["valid 1", "valid 2"],
+            "{message_data}"
+        );
+        assert_eq!(
+            texts(&session.get_items(None).await.unwrap()),
+            vec!["valid 0", "valid 1", "valid 2"],
+            "{message_data}"
+        );
+    }
 }
 
 #[tokio::test]

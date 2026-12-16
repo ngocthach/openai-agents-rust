@@ -40,3 +40,23 @@ fn pretty_print_run_error_details_zero_output_guardrails() {
     let text = details(0, 0).pretty_print();
     assert!(text.contains("0 output guardrail result(s)"), "{text}");
 }
+
+/// `test_run_error_details_str_escapes_terminal_controls`: control characters in the agent name
+/// are escaped in the summary, tabs and line breaks kept, and the stored name left as it was.
+#[test]
+fn run_error_details_escape_terminal_controls() {
+    let name = "世界\t\n\x1b[2J\x7f\u{9b}31m";
+    let details = RunErrorDetails {
+        last_agent: name.into(),
+        ..Default::default()
+    };
+
+    let rendered = details.to_string();
+
+    assert!(
+        rendered.contains("Agent(name=\"世界\t\n\\x1b[2J\\x7f\\x9b31m\", ...)"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains(['\x1b', '\x7f', '\u{9b}']), "{rendered}");
+    assert_eq!(details.last_agent, name);
+}

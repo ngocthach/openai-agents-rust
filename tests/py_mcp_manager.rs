@@ -269,6 +269,48 @@ impl CleanupFailingServer {
 
 lifecycle_server!(CleanupFailingServer);
 
+/// Port of Python's `HandleCountingServer`: a transport that reopens over a live handle without
+/// complaint, so a reconnect over an uncleaned server shows up as a second live handle.
+#[derive(Debug)]
+struct HandleCountingServer {
+    name: String,
+    config: MCPServerConfig,
+    fail_cleanup: AtomicBool,
+    connect_calls: AtomicUsize,
+    live_handles: AtomicUsize,
+}
+
+impl HandleCountingServer {
+    fn new(name: &str) -> Arc<Self> {
+        Arc::new(HandleCountingServer {
+            name: name.to_string(),
+            config: MCPServerConfig::default(),
+            fail_cleanup: AtomicBool::new(false),
+            connect_calls: AtomicUsize::new(0),
+            live_handles: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl HandleCountingServer {
+    async fn do_connect(&self) -> Result<()> {
+        self.connect_calls.fetch_add(1, Ordering::SeqCst);
+        self.live_handles.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn do_cleanup(&self) -> Result<()> {
+        if self.fail_cleanup.load(Ordering::SeqCst) {
+            return Err(AgentsError::other("cleanup failed"));
+        }
+        let _ = self
+            .live_handles
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        Ok(())
+    }
+}
+
+lifecycle_server!(HandleCountingServer);
+
 /// A server whose connect blocks past the manager's connect timeout.
 #[derive(Debug)]
 struct SlowConnectServer {
@@ -820,4 +862,116 @@ async fn manager_hides_custom_server_names_in_redacted_mode() {
             "{text}"
         );
     }
+}
+
+fn failed_names(manager: &MCPServerManager) -> Vec<String> {
+    manager
+        .failed_servers()
+        .iter()
+        .map(|(server, _)| server.name().to_string())
+        .collect()
+}
+
+/// `test_full_reconnect_preserves_live_handle_until_cleanup_succeeds`: a full reconnect does not
+/// reopen a server whose cleanup failed; it stays failed with its cleanup error, and the next
+/// reconnect closes and retries it.
+#[tokio::test]
+async fn full_reconnect_leaves_a_server_whose_cleanup_failed() {
+    let first = FlakyServer::new("first", 0);
+    let dirty = HandleCountingServer::new("dirty");
+    let last = FlakyServer::new("last", 0);
+    let mut manager = MCPServerManager::new(vec![
+        as_server(first.clone()),
+        as_server(dirty.clone()),
+        as_server(last.clone()),
+    ]);
+    manager.set_strict(true);
+    manager.connect_all().await.unwrap();
+    dirty.fail_cleanup.store(true, Ordering::SeqCst);
+
+    manager.reconnect(false).await.unwrap();
+
+    assert_eq!(names(&manager.active_servers()), vec!["first", "last"]);
+    assert_eq!(failed_names(&manager), vec!["dirty"]);
+    assert_eq!(
+        manager.errors(),
+        vec![("dirty".into(), "cleanup failed".into())]
+    );
+    assert_eq!(dirty.live_handles.load(Ordering::SeqCst), 1);
+    assert_eq!((first.connect_calls(), last.connect_calls()), (2, 2));
+
+    dirty.fail_cleanup.store(false, Ordering::SeqCst);
+    manager.reconnect(true).await.unwrap();
+
+    assert_eq!(
+        names(&manager.active_servers()),
+        vec!["first", "dirty", "last"]
+    );
+    assert!(manager.failed_servers().is_empty());
+    assert!(manager.errors().is_empty());
+    assert_eq!(dirty.connect_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(dirty.live_handles.load(Ordering::SeqCst), 1);
+    assert_eq!((first.connect_calls(), last.connect_calls()), (2, 2));
+    manager.cleanup_all().await;
+    assert_eq!(dirty.live_handles.load(Ordering::SeqCst), 0);
+}
+
+/// `test_full_reconnect_preserves_strict_parallel_cleanup_error`: with parallel connects, a
+/// strict full reconnect reports the cleanup failure.
+#[tokio::test]
+async fn strict_parallel_full_reconnect_reports_the_cleanup_failure() {
+    let dirty = HandleCountingServer::new("dirty");
+    let healthy = FlakyServer::new("healthy", 0);
+    let mut manager =
+        MCPServerManager::new(vec![as_server(dirty.clone()), as_server(healthy.clone())])
+            .with_connect_in_parallel(true);
+    manager.set_strict(true);
+    manager.connect_all().await.unwrap();
+    dirty.fail_cleanup.store(true, Ordering::SeqCst);
+
+    let error = manager.reconnect(false).await.unwrap_err();
+
+    assert_eq!(error.to_string(), "cleanup failed");
+    assert_eq!(names(&manager.active_servers()), vec!["healthy"]);
+    assert_eq!(failed_names(&manager), vec!["dirty"]);
+    assert_eq!(
+        manager.errors(),
+        vec![("dirty".into(), "cleanup failed".into())]
+    );
+    assert_eq!(dirty.connect_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(healthy.connect_calls(), 2);
+}
+
+/// `test_full_reconnect_keeps_cleanup_failure_on_strict_connect_error`: a connect failure is
+/// what a strict reconnect reports, the cleanup failure is kept, and the failures are listed in
+/// configured order for the next reconnect.
+#[tokio::test]
+async fn strict_full_reconnect_keeps_a_cleanup_failure_behind_a_connect_error() {
+    let first = FlakyServer::new("first", 0);
+    let dirty = HandleCountingServer::new("dirty");
+    let mut manager =
+        MCPServerManager::new(vec![as_server(first.clone()), as_server(dirty.clone())]);
+    manager.set_strict(true);
+    manager.connect_all().await.unwrap();
+    dirty.fail_cleanup.store(true, Ordering::SeqCst);
+    first.failures_remaining.store(1, Ordering::SeqCst);
+
+    let error = manager.reconnect(false).await.unwrap_err();
+
+    assert_eq!(error.to_string(), "connect failed");
+    assert!(manager.active_servers().is_empty());
+    assert_eq!(failed_names(&manager), vec!["first", "dirty"]);
+    assert_eq!(
+        manager.errors(),
+        vec![
+            ("first".into(), "connect failed".into()),
+            ("dirty".into(), "cleanup failed".into()),
+        ]
+    );
+
+    dirty.fail_cleanup.store(false, Ordering::SeqCst);
+    manager.reconnect(true).await.unwrap();
+    assert_eq!(names(&manager.active_servers()), vec!["first", "dirty"]);
+    assert!(manager.failed_servers().is_empty());
+    assert!(manager.errors().is_empty());
 }

@@ -1,5 +1,7 @@
 //! Token usage tracking. Mirrors `agents.usage`.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -12,6 +14,18 @@ pub struct InputTokensDetails {
     /// Tokens written to the prompt cache.
     #[serde(default)]
     pub cache_write_tokens: u64,
+}
+
+impl InputTokensDetails {
+    /// The details as Python serializes them: the `openai` package's model (from 3.48) also
+    /// declares the cache-write breakdown, so the key is always present, and null without one.
+    pub(crate) fn to_python_json(&self) -> Value {
+        serde_json::json!({
+            "cached_tokens": self.cached_tokens,
+            "cache_write_tokens": self.cache_write_tokens,
+            "cache_write_tokens_details": null,
+        })
+    }
 }
 
 /// Details about the output tokens of a request.
@@ -58,6 +72,18 @@ pub struct Usage {
     pub request_usage_entries: Vec<RequestUsage>,
 }
 
+impl From<&Usage> for RequestUsage {
+    fn from(usage: &Usage) -> Self {
+        RequestUsage {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            total_tokens: usage.total_tokens,
+            input_tokens_details: usage.input_tokens_details.clone(),
+            output_tokens_details: usage.output_tokens_details.clone(),
+        }
+    }
+}
+
 impl Usage {
     /// Usage for a single request with the given token counts.
     pub fn single(input_tokens: u64, output_tokens: u64) -> Self {
@@ -102,25 +128,42 @@ impl Usage {
     /// Each failed attempt still consumed a request, so it is counted and gets a zero-token
     /// [`RequestUsage`] entry ahead of the successful one. Mirrors `apply_retry_attempt_usage`.
     pub fn apply_retry_attempt_usage(&mut self, failed_attempts: u64) {
+        self.apply_retry_attempt_usage_with(failed_attempts, &BTreeMap::new());
+    }
+
+    /// [`apply_retry_attempt_usage`](Self::apply_retry_attempt_usage) where some failed
+    /// attempts reported their own usage (a `response.failed` or `response.incomplete`
+    /// response carries the tokens it consumed), keyed by 1-based attempt number. Those attempts
+    /// are counted with their tokens instead of a zero entry.
+    pub fn apply_retry_attempt_usage_with(
+        &mut self,
+        failed_attempts: u64,
+        reported: &BTreeMap<u64, Usage>,
+    ) {
         if failed_attempts == 0 {
             return;
         }
-        let mut entries = std::mem::take(&mut self.request_usage_entries);
-        if entries.is_empty() {
-            entries.push(RequestUsage {
-                input_tokens: self.input_tokens,
-                output_tokens: self.output_tokens,
-                total_tokens: self.total_tokens,
-                input_tokens_details: self.input_tokens_details.clone(),
-                output_tokens_details: self.output_tokens_details.clone(),
-            });
+        let mut successful = std::mem::take(&mut self.request_usage_entries);
+        if successful.is_empty() {
+            successful.push(RequestUsage::from(&*self));
         }
-        self.requests = self.requests.max(1) + failed_attempts;
-        let mut all: Vec<RequestUsage> = std::iter::repeat_with(RequestUsage::default) // one zero entry per failed attempt
-            .take(failed_attempts as usize)
-            .collect();
-        all.extend(entries);
-        self.request_usage_entries = all;
+        self.requests = self.requests.max(1);
+        for attempt in 1..=failed_attempts {
+            match reported.get(&attempt) {
+                None => {
+                    self.requests += 1;
+                    self.request_usage_entries.push(RequestUsage::default());
+                }
+                Some(usage) => {
+                    let before = self.request_usage_entries.len();
+                    self.add(usage);
+                    if self.request_usage_entries.len() == before {
+                        self.request_usage_entries.push(RequestUsage::from(usage));
+                    }
+                }
+            }
+        }
+        self.request_usage_entries.extend(successful);
     }
 
     /// Build a single-request usage from a Responses API `usage` object.
@@ -213,14 +256,160 @@ impl Usage {
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "total_tokens": self.total_tokens,
-            "input_tokens_details": {
-                "cached_tokens": self.input_tokens_details.cached_tokens,
-                "cache_write_tokens": self.input_tokens_details.cache_write_tokens,
-            },
+            "input_tokens_details": self.input_tokens_details.to_python_json(),
             "output_tokens_details": {
                 "reasoning_tokens": self.output_tokens_details.reasoning_tokens,
             },
         })
+    }
+}
+
+/// The aggregate counters of `usage`, without the per-request breakdown.
+fn totals(usage: &Usage) -> Usage {
+    Usage {
+        request_usage_entries: Vec::new(),
+        ..usage.clone()
+    }
+}
+
+/// `end - start` for every aggregate counter, never below zero. Port of `_usage_delta`.
+pub(crate) fn usage_delta(start: &Usage, end: &Usage) -> Usage {
+    let d = |end: u64, start: u64| end.saturating_sub(start);
+    Usage {
+        requests: d(end.requests, start.requests),
+        input_tokens: d(end.input_tokens, start.input_tokens),
+        output_tokens: d(end.output_tokens, start.output_tokens),
+        total_tokens: d(end.total_tokens, start.total_tokens),
+        input_tokens_details: InputTokensDetails {
+            cached_tokens: d(
+                end.input_tokens_details.cached_tokens,
+                start.input_tokens_details.cached_tokens,
+            ),
+            cache_write_tokens: d(
+                end.input_tokens_details.cache_write_tokens,
+                start.input_tokens_details.cache_write_tokens,
+            ),
+        },
+        output_tokens_details: OutputTokensDetails {
+            reasoning_tokens: d(
+                end.output_tokens_details.reasoning_tokens,
+                start.output_tokens_details.reasoning_tokens,
+            ),
+        },
+        request_usage_entries: Vec::new(),
+    }
+}
+
+/// Usage added under one run that measures task and turn spans, keyed by usage accumulator.
+type SpanUsageScope = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<usize, Usage>>>;
+
+/// The span usage scopes of the current run and the runs enclosing it, outermost first.
+pub(crate) type SpanUsageScopes = std::sync::Arc<Vec<SpanUsageScope>>;
+
+tokio::task_local! {
+    static SPAN_USAGE_SCOPES: SpanUsageScopes;
+}
+
+/// The span usage scopes of the current task, to carry into a spawned task.
+pub(crate) fn span_usage_scopes() -> Option<SpanUsageScopes> {
+    SPAN_USAGE_SCOPES.try_with(Clone::clone).ok()
+}
+
+/// Run `fut` with `scopes` (captured by [`span_usage_scopes`]) as its span usage scopes.
+pub(crate) async fn with_span_usage_scopes<F: std::future::Future>(
+    scopes: Option<SpanUsageScopes>,
+    fut: F,
+) -> F::Output {
+    match scopes {
+        Some(scopes) => SPAN_USAGE_SCOPES.scope(scopes, fut).await,
+        None => fut.await,
+    }
+}
+
+/// The current scopes plus a new one for a run, so the usage that run and its descendants add
+/// can be told apart from what parallel sibling runs add. Run the run's work under them with
+/// [`with_span_usage_scopes`]. Port of `track_span_usage`.
+pub(crate) fn nested_span_usage_scopes() -> SpanUsageScopes {
+    let mut scopes: Vec<SpanUsageScope> = span_usage_scopes()
+        .map(|scopes| scopes.as_ref().clone())
+        .unwrap_or_default();
+    scopes.push(SpanUsageScope::default());
+    std::sync::Arc::new(scopes)
+}
+
+/// Record usage added to the accumulator `key` in every enclosing scope that measures it. Port
+/// of the scope bookkeeping in `Usage.add`.
+pub(crate) fn record_span_usage(key: usize, added: &Usage) {
+    let Some(scopes) = span_usage_scopes() else {
+        return;
+    };
+    for scope in scopes.iter() {
+        if let Some(total) = scope.lock().expect("span usage scope").get_mut(&key) {
+            total.add(&totals(added));
+            total.request_usage_entries.clear();
+        }
+    }
+}
+
+/// The usage a task or turn span reports: what the accumulator gained since the span started,
+/// less what attributable parallel sibling runs added meanwhile. Additions with no known owner
+/// keep their timing. Port of `start_span_usage`.
+pub(crate) struct SpanUsage {
+    start: Usage,
+    /// The outermost and the current scope, with how far they differed at the start.
+    tracked: Option<(SpanUsageScope, SpanUsageScope, Usage)>,
+    key: usize,
+}
+
+impl SpanUsage {
+    /// Start measuring the accumulator `key`, whose current value is `usage`, under the current
+    /// task's scopes.
+    pub(crate) fn start(key: usize, usage: &Usage) -> Self {
+        Self::start_in(span_usage_scopes(), key, usage)
+    }
+
+    /// Like [`start`](Self::start), under `scopes`: a run measures its task span under the
+    /// scopes its work is about to run in.
+    pub(crate) fn start_in(scopes: Option<SpanUsageScopes>, key: usize, usage: &Usage) -> Self {
+        let tracked = scopes.filter(|scopes| scopes.len() >= 2).map(|scopes| {
+            let root = scopes[0].clone();
+            let local = scopes[scopes.len() - 1].clone();
+            root.lock()
+                .expect("span usage scope")
+                .entry(key)
+                .or_default();
+            local
+                .lock()
+                .expect("span usage scope")
+                .entry(key)
+                .or_default();
+            let outside = Self::outside(&root, &local, key);
+            (root, local, outside)
+        });
+        SpanUsage {
+            start: totals(usage),
+            tracked,
+            key,
+        }
+    }
+
+    /// What the outermost run saw added that this run did not add itself.
+    fn outside(root: &SpanUsageScope, local: &SpanUsageScope, key: usize) -> Usage {
+        let root = root.lock().expect("span usage scope")[&key].clone();
+        let local = local.lock().expect("span usage scope")[&key].clone();
+        usage_delta(&local, &root)
+    }
+
+    /// The usage to report when the accumulator's value has become `end`.
+    pub(crate) fn delta(&self, end: &Usage) -> Usage {
+        let shared = usage_delta(&self.start, end);
+        match &self.tracked {
+            None => shared,
+            Some((root, local, outside_start)) => {
+                let outside = usage_delta(outside_start, &Self::outside(root, local, self.key));
+                usage_delta(&outside, &shared)
+            }
+        }
     }
 }
 

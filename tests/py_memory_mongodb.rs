@@ -693,25 +693,30 @@ async fn corrupted_and_malformed_documents_are_skipped() {
 
 #[tokio::test]
 async fn limit_counts_valid_items_past_corrupt_newest_documents() {
-    let mock = MockMongo::start().await;
-    let session = mock.session("limit_corrupt").await;
-    session
-        .add_items(vec![user("valid 0"), assistant("valid 1"), user("valid 2")])
-        .await
-        .unwrap();
-    mock.insert_raw(
-        "agent_messages",
-        doc! {"session_id": "limit_corrupt", "seq": 50i64, "generation": 0i64, "message_data": ["not valid json {{{"]},
-    );
+    // Data that does not parse and a stored JSON `null` are both corrupt.
+    for message_data in ["not valid json {{{", "null"] {
+        let mock = MockMongo::start().await;
+        let session = mock.session("limit_corrupt").await;
+        session
+            .add_items(vec![user("valid 0"), assistant("valid 1"), user("valid 2")])
+            .await
+            .unwrap();
+        mock.insert_raw(
+            "agent_messages",
+            doc! {"session_id": "limit_corrupt", "seq": 50i64, "generation": 0i64, "message_data": [message_data]},
+        );
 
-    assert_eq!(
-        texts(&session.get_items(Some(2)).await.unwrap()),
-        vec!["valid 1", "valid 2"]
-    );
-    assert_eq!(
-        texts(&session.get_items(Some(10)).await.unwrap()),
-        vec!["valid 0", "valid 1", "valid 2"]
-    );
+        assert_eq!(
+            texts(&session.get_items(Some(2)).await.unwrap()),
+            vec!["valid 1", "valid 2"],
+            "{message_data}"
+        );
+        assert_eq!(
+            texts(&session.get_items(Some(10)).await.unwrap()),
+            vec!["valid 0", "valid 1", "valid 2"],
+            "{message_data}"
+        );
+    }
 }
 
 #[tokio::test]

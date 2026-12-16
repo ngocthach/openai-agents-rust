@@ -808,7 +808,7 @@ pub fn websocket_retry_advice(
     }
     if message.starts_with(WS_PRE_EVENT_DISCONNECT_MESSAGE) {
         if message.ends_with(REQUEST_SENT_SUFFIX) {
-            return Some(if stateful {
+            return Some(if stateful || request.has_hosted_mcp {
                 dont_retry(false)
             } else {
                 retry(None)
@@ -888,6 +888,14 @@ fn encode(s: &str) -> String {
 
 #[async_trait]
 impl Model for OpenAIResponsesWSModel {
+    fn request_settings(
+        &self,
+        settings: crate::model_settings::ModelSettings,
+        context: &crate::models::RequestSettingsContext<'_>,
+    ) -> crate::model_settings::ModelSettings {
+        self.inner.request_settings(settings, context)
+    }
+
     async fn get_response(&self, request: ModelRequest) -> Result<ModelResponse> {
         let span = response_span(request.tracing.is_disabled());
         span.start();
@@ -922,7 +930,7 @@ impl Model for OpenAIResponsesWSModel {
             ),
             Err(e) => {
                 record_model_error_on_span(&span, "Error getting response", e, include_data);
-                crate::logger::log_model_action_error("Error getting response", e);
+                crate::logger::log_model_and_tool_action_error("Error getting response", e);
             }
         }
         span.finish();
@@ -938,7 +946,7 @@ impl Model for OpenAIResponsesWSModel {
             Ok(s) => s,
             Err(e) => {
                 record_model_error_on_span(&span, "Error streaming response", &e, include_data);
-                crate::logger::log_model_action_error("Error streaming response", &e);
+                crate::logger::log_model_and_tool_action_error("Error streaming response", &e);
                 span.finish();
                 return Err(e);
             }
@@ -983,7 +991,7 @@ impl Model for OpenAIResponsesWSModel {
                 }
                 Err(e) => {
                     record_model_error_on_span(span, "Error streaming response", &e, include_data);
-                    crate::logger::log_model_action_error("Error streaming response", &e);
+                    crate::logger::log_model_and_tool_action_error("Error streaming response", &e);
                     (vec![Err(e)], false)
                 }
             }
@@ -1108,6 +1116,7 @@ mod tests {
             stream: true,
             previous_response_id: stateful.then_some("resp_1"),
             conversation_id: None,
+            has_hosted_mcp: false,
         })
     }
 

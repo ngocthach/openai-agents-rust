@@ -95,3 +95,33 @@ fn enum_and_literal_labels_follow_the_python_formats() {
     );
     assert_eq!(label(json!({"const": null})), "literal(null)");
 }
+
+/// Python's `test_default_builder_preserves_non_ascii` and
+/// `test_schema_summary_labels_preserve_non_ascii`: structured input, schema descriptions and
+/// enum and literal labels keep non-ASCII text readable.
+#[test]
+fn structured_input_keeps_non_ascii_text_readable() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "city": {"type": "string", "description": "Город"},
+            "choice": {"enum": ["Москва", "東京"]},
+            "fixed": {"const": "Москва"},
+        },
+    });
+    let params = json!({"city": "Москва 東京"});
+    let text = openai_agents_sdk::agent::default_tool_input_builder(
+        &openai_agents_sdk::agent::StructuredToolInput {
+            params: &params,
+            summary: None,
+            json_schema: Some(&schema),
+        },
+    );
+    let summary = build_schema_summary(&schema).expect("a summary");
+
+    assert!(text.contains("Москва 東京"), "{text}");
+    assert!(text.contains("Город"), "{text}");
+    assert!(!text.contains("\\u"), "{text}");
+    assert!(summary.contains(r#"enum("Москва" | "東京")"#), "{summary}");
+    assert!(summary.contains(r#"literal("Москва")"#), "{summary}");
+}

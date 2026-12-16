@@ -635,10 +635,7 @@ async fn input_guardrail_runs_on_invalid_json() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(
-        output,
-        json!("An error occurred while running the tool. Please try again.")
-    );
+    assert_eq!(output, json!("An error occurred while running the tool."));
 }
 
 #[tokio::test]
@@ -949,10 +946,7 @@ async fn default_function_tool_error_trace_respects_sensitive_data_setting() {
     .unwrap();
     let items = first_turn(&result);
     assert_eq!(items.len(), 2);
-    assert_function_output(
-        &items[1],
-        "An error occurred while running the tool. Please try again.",
-    );
+    assert_function_output(&items[1], "An error occurred while running the tool.");
     let spans = function_spans("error_tool_default");
     assert_eq!(spans.len(), 1);
     let error = &spans[0]["error"];

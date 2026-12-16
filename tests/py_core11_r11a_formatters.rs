@@ -36,7 +36,7 @@ use openai_agents_sdk::{
 use serde_json::{Value, json};
 
 const SECRET: &str = "synthetic-private-exception-detail";
-const GENERIC: &str = "An error occurred while running the tool. Please try again.";
+const GENERIC: &str = "An error occurred while running the tool.";
 const APPROVED: &str = "Order IDs must start with ORD-.";
 const NOT_APPROVED: &str = "Tool execution was not approved.";
 

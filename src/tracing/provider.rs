@@ -22,6 +22,22 @@ pub trait TraceProvider: Send + Sync + fmt::Debug {
     fn set_processors(&self, processors: Vec<Arc<dyn TracingProcessor>>);
     /// Add a processor, keeping the default OpenAI exporter.
     fn add_processor(&self, processor: Arc<dyn TracingProcessor>);
+    /// A snapshot of the registered processors, in registration order. Mirrors
+    /// `TraceProvider.get_processors`; a custom provider opts in by overriding it, and the
+    /// default reports that inspection is not supported.
+    fn get_processors(&self) -> crate::Result<Vec<Arc<dyn TracingProcessor>>> {
+        Err(crate::AgentsError::user(
+            "This trace provider does not support processor inspection",
+        ))
+    }
+    /// Remove every registration of this exact processor instance, without flushing or
+    /// shutting it down. Mirrors `TraceProvider.remove_processor`; a custom provider opts in by
+    /// overriding it, and the default reports that removal is not supported.
+    fn remove_processor(&self, _processor: &Arc<dyn TracingProcessor>) -> crate::Result<()> {
+        Err(crate::AgentsError::user(
+            "This trace provider does not support processor removal",
+        ))
+    }
     /// A trace started.
     fn on_trace_start(&self, trace: &Trace);
     /// A trace finished.
@@ -195,6 +211,31 @@ impl TraceProvider for DefaultTraceProvider {
         list.push(processor);
     }
 
+    fn get_processors(&self) -> crate::Result<Vec<Arc<dyn TracingProcessor>>> {
+        Ok(self.processors())
+    }
+
+    /// Missing instances are ignored. Remove processors between traces: dispatch works on a
+    /// snapshot, so a callback already running is not waited for and an active trace or span is
+    /// not balanced. The processor's owner stays responsible for its cleanup.
+    fn remove_processor(&self, processor: &Arc<dyn TracingProcessor>) -> crate::Result<()> {
+        // Identity is the data pointer: the same object can sit behind different vtables.
+        let target = Arc::as_ptr(processor) as *const ();
+        let mut guard = self.processors.write().expect("provider poisoned");
+        let current = guard
+            .clone()
+            .unwrap_or_else(|| vec![default_processor() as Arc<dyn TracingProcessor>]);
+        let remaining: Vec<_> = current
+            .iter()
+            .filter(|registered| Arc::as_ptr(registered) as *const () != target)
+            .cloned()
+            .collect();
+        if remaining.len() != current.len() {
+            *guard = Some(remaining);
+        }
+        Ok(())
+    }
+
     fn on_trace_start(&self, trace: &Trace) {
         for p in self.processors() {
             isolate("on_trace_start", &p, || p.on_trace_start(trace));
@@ -234,6 +275,51 @@ impl TraceProvider for DefaultTraceProvider {
     fn shutdown_with_timeout(&self, timeout: Duration) {
         for p in self.processors() {
             isolate("shutdown", &p, || p.shutdown_with_timeout(timeout));
+        }
+    }
+}
+
+/// The processors a function tool call's ID will be offered to, taken before its span starts:
+/// the built-in provider's, when it is the provider installed. Another provider is offered
+/// nothing, as Python offers the ID only through its built-in multi-processor.
+pub(crate) fn function_tool_call_id_processors() -> Option<Vec<Arc<dyn TracingProcessor>>> {
+    let builtin = default_provider();
+    let installed_is_builtin = match INSTALLED.read().expect("provider poisoned").as_ref() {
+        None => true,
+        Some(installed) => std::ptr::addr_eq(Arc::as_ptr(installed), Arc::as_ptr(&builtin)),
+    };
+    installed_is_builtin.then(|| builtin.processors())
+}
+
+/// Offer a started function span's call ID to `processors` (from
+/// [`function_tool_call_id_processors`]). Once the processors are replaced — even by one of
+/// these callbacks — the rest are skipped: a replacement never saw the span start. A panicking
+/// processor is logged with a fixed message only, since the panic can carry the ID. Port of
+/// Python's `_function_tool_id_callback`.
+pub(crate) fn offer_function_tool_call_id(
+    processors: &[Arc<dyn TracingProcessor>],
+    span: &Span,
+    call_id: &str,
+) {
+    let builtin = default_provider();
+    for processor in processors {
+        let current = builtin.processors();
+        let unchanged = current.len() == processors.len()
+            && current
+                .iter()
+                .zip(processors)
+                .all(|(now, then)| Arc::ptr_eq(now, then));
+        if !unchanged {
+            return;
+        }
+        let offered = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            processor.on_function_tool_call_id(span, call_id)
+        }));
+        if offered.is_err() {
+            log::error!(
+                target: crate::logger::LOG_TARGET,
+                "Error in trace processor during on_function_tool_call_id"
+            );
         }
     }
 }

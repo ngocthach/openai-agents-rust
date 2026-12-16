@@ -298,10 +298,32 @@ fn split_lines(text: &str) -> Vec<&str> {
     lines
 }
 
+/// Text before a ` #` or `\t#` comment. The comment stays in the indexed value; it is only
+/// ignored when deciding whether the value is plain text.
+fn without_comment(value: &str) -> &str {
+    value
+        .char_indices()
+        .find(|(index, c)| matches!(c, ' ' | '\t') && value[index + 1..].starts_with('#'))
+        .map_or(value, |(index, _)| &value[..index])
+}
+
+/// Whether a value starts with a YAML indicator or is a mapping entry, so it is not plain text.
+fn is_non_plain_value(value: &str) -> bool {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(c) if "[]{},#&*!|>'\"%@`".contains(c) => return true,
+        Some('-' | '?') if matches!(chars.next(), None | Some(' ' | '\t')) => return true,
+        _ => {}
+    }
+    value.char_indices().any(|(index, c)| {
+        c == ':' && matches!(value[index + 1..].chars().next(), None | Some(' ' | '\t'))
+    })
+}
+
 /// Read the string metadata subset used by skill indexes, without a YAML dependency.
 ///
 /// Mirrors Python's `_parse_frontmatter`. Supports single-line values, indented wrapped plain
-/// values, and folded/literal blocks with optional indentation/chomping indicators and header
+/// values that may start on the next line, and folded/literal blocks with optional indentation/chomping indicators and header
 /// comments. Block values have outer whitespace removed for the index; chomping indicators are
 /// accepted but do not change that normalization. Internal paragraph breaks and block
 /// indentation survive.
@@ -364,10 +386,23 @@ pub fn parse_frontmatter(markdown: &str) -> BTreeMap<String, String> {
         {
             let inner: Vec<char> = parsed.chars().collect();
             parsed = inner[1..inner.len() - 1].iter().collect();
-        } else if !parsed.is_empty() && !continuation.is_empty() {
-            let mut parts = vec![parsed.clone()];
-            parts.extend(continuation.iter().map(|item| item.trim().to_string()));
-            parsed = fold_lines(&parts);
+        } else if !continuation.is_empty() {
+            // A value may start on the line below its key, unless that line opens a mapping,
+            // a sequence or another non-plain YAML value.
+            let first_value = if parsed.is_empty() {
+                continuation
+                    .iter()
+                    .map(|item| item.trim())
+                    .find(|item| !item.is_empty())
+                    .unwrap_or("")
+            } else {
+                parsed.as_str()
+            };
+            if !parsed.is_empty() || !is_non_plain_value(without_comment(first_value)) {
+                let mut parts = vec![parsed.clone()];
+                parts.extend(continuation.iter().map(|item| item.trim().to_string()));
+                parsed = fold_lines(&parts);
+            }
         }
         metadata.insert(key.trim().to_string(), parsed);
     }
@@ -1111,7 +1146,29 @@ impl Skills {
                 if !matches!(child.kind, EntryKind::Dir { .. }) {
                     continue;
                 }
-                let name = to_posix(key);
+                let Ok(name) = validate_relative_path(key, "skill directory") else {
+                    continue;
+                };
+                // A declared skill is listed only when its SKILL.md is readable: a skills
+                // directory the manifest already declared keeps it from being materialized, and
+                // a failed or shallow listing can still leave a known skill readable.
+                let skill_file = format!(
+                    "{}/{}/{name}/SKILL.md",
+                    manifest.root().trim_end_matches('/'),
+                    self.skills_path
+                );
+                if binding
+                    .session
+                    .read_for_availability(&skill_file, binding.run_as.as_ref())
+                    .await
+                    .is_err()
+                {
+                    log::warn!(
+                        target: crate::logger::LOG_TARGET,
+                        "Skipping declared skill {name:?} because its SKILL.md could not be read."
+                    );
+                    continue;
+                }
                 metadata.push(SkillMetadata {
                     description: child
                         .description

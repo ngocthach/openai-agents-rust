@@ -16,6 +16,13 @@ pub const REDACTED_INVALID_JSON_MESSAGE: &str = "Invalid JSON when parsing model
 /// The message of an error that replaced a failure whose details are redacted.
 pub const DATA_REDACTED_ERROR_MESSAGE: &str = "Error details are redacted.";
 
+/// The message of the error raised when a run state that requires
+/// `RunConfig::run_handoff_input_guardrails` is resumed without it. Only the application can
+/// correct this, so it reaches the caller through every agent tool instead of becoming a tool
+/// output, and the same state can be retried with the option.
+pub const HANDOFF_GUARDRAIL_CONFIG_ERROR_MESSAGE: &str = "This RunState requires RunConfig::run_handoff_input_guardrails. Pass the original \
+     configuration and retry.";
+
 /// Snapshot of the run captured when the runner raises an error.
 #[derive(Debug, Clone, Default)]
 pub struct RunErrorDetails {
@@ -41,8 +48,10 @@ pub struct RunErrorDetails {
 
 impl RunErrorDetails {
     /// The multi-line summary Python's `pretty_print_run_error_details` builds for `str(details)`.
+    /// Terminal control characters, as in an agent name, are escaped so printing the summary
+    /// cannot drive the terminal.
     pub fn pretty_print(&self) -> String {
-        format!(
+        crate::result::escape_terminal_controls(&format!(
             "RunErrorDetails:\n- Last agent: Agent(name=\"{}\", ...)\n- {} new item(s)\n- {} raw response(s)\n- {} input guardrail result(s)\n- {} output guardrail result(s)\n- {} tool input guardrail result(s)\n- {} tool output guardrail result(s)\n(See `RunErrorDetails` for more details)",
             self.last_agent,
             self.new_items.len(),
@@ -51,7 +60,7 @@ impl RunErrorDetails {
             self.output_guardrail_results.len(),
             self.tool_input_guardrail_results.len(),
             self.tool_output_guardrail_results.len(),
-        )
+        ))
     }
 }
 
@@ -76,6 +85,9 @@ pub enum AgentsError {
     ModelBehaviorError {
         message: String,
         run_data: Option<Box<RunErrorDetails>>,
+        /// Usage the provider reported on the failed or incomplete response behind this error,
+        /// so the run still counts the tokens it consumed.
+        terminal_usage: Option<Box<Usage>>,
     },
 
     /// The model refused to answer while a structured output type was requested.
@@ -202,6 +214,23 @@ impl AgentsError {
         AgentsError::ModelBehaviorError {
             message: message.into(),
             run_data: None,
+            terminal_usage: None,
+        }
+    }
+
+    /// Record the usage the provider reported on the response this error ended.
+    pub(crate) fn with_terminal_usage(mut self, usage: Usage) -> Self {
+        if let AgentsError::ModelBehaviorError { terminal_usage, .. } = &mut self {
+            *terminal_usage = Some(Box::new(usage));
+        }
+        self
+    }
+
+    /// The usage reported on the failed or incomplete response behind this error, if any.
+    pub fn terminal_usage(&self) -> Option<&Usage> {
+        match self {
+            AgentsError::ModelBehaviorError { terminal_usage, .. } => terminal_usage.as_deref(),
+            _ => None,
         }
     }
 
@@ -260,6 +289,20 @@ impl AgentsError {
         AgentsError::user(DATA_REDACTED_ERROR_MESSAGE)
     }
 
+    /// A protected run state was resumed without `RunConfig::run_handoff_input_guardrails`.
+    pub(crate) fn handoff_guardrail_config() -> Self {
+        AgentsError::user(HANDOFF_GUARDRAIL_CONFIG_ERROR_MESSAGE)
+    }
+
+    /// Whether this is [`Self::handoff_guardrail_config`], which no tool error handler may turn
+    /// into a tool output (Python's `_HandoffGuardrailConfigError`).
+    pub(crate) fn is_handoff_guardrail_config(&self) -> bool {
+        matches!(
+            self,
+            AgentsError::UserError { message, .. } if message == HANDOFF_GUARDRAIL_CONFIG_ERROR_MESSAGE
+        )
+    }
+
     /// Whether the error was raised without its data because the logging policy redacts it
     /// (Python's `_is_error_data_redacted`). Such an error carries no run data, and a later
     /// failure (a session write, an error handler) is replaced by [`Self::data_redacted`]
@@ -270,6 +313,24 @@ impl AgentsError {
                 message == REDACTED_INVALID_JSON_MESSAGE || message == DATA_REDACTED_ERROR_MESSAGE
             }
             AgentsError::UserError { message, .. } => message == DATA_REDACTED_ERROR_MESSAGE,
+            _ => false,
+        }
+    }
+
+    /// Whether this is a tool argument or output validation failure (invalid tool input JSON, a
+    /// tool output that does not match its declared type, an unparseable `apply_patch` call).
+    /// Under tool-data redaction Python marks these as data-redacted, so the run attaches none of
+    /// its own data to them either.
+    pub(crate) fn is_tool_validation_error(&self) -> bool {
+        match self {
+            AgentsError::ModelBehaviorError { message, .. } => {
+                message.starts_with("Invalid JSON input for tool ")
+                    || message == "Invalid apply_patch input JSON."
+            }
+            AgentsError::UserError { message, .. } => {
+                message.starts_with("Function tool ")
+                    && message.contains(" returned an output that does not match its declared ")
+            }
             _ => false,
         }
     }

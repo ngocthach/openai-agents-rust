@@ -85,13 +85,66 @@ impl PhaseTwoSelectionItem {
 /// thing, and both must rank below every real timestamp: comparing the strings as they are would
 /// sort `unknown` *above* every ISO timestamp, which would make the newest known rollouts the
 /// first ones a capped selection drops.
+///
+/// A timestamp with a `Z` or numeric UTC offset sorts by its UTC instant, so memories written
+/// across time zones order correctly; its fraction is kept as digits, not truncated to a
+/// precision. Any other value sorts as written.
 pub fn updated_at_sort_key(updated_at: &str) -> (u8, String) {
     let value = updated_at.trim();
     if value.is_empty() || value == "unknown" {
-        (0, String::new())
-    } else {
-        (1, value.to_string())
+        return (0, String::new());
     }
+    (1, utc_sort_key(value).unwrap_or_else(|| value.to_string()))
+}
+
+/// `<UTC date>T<UTC time>.<fraction without trailing zeros>` for an offset timestamp. Port of
+/// `_OFFSET_TIMESTAMP` and the conversion around it.
+fn utc_sort_key(value: &str) -> Option<String> {
+    let (rest, offset_minutes) = if let Some(rest) = value.strip_suffix('Z') {
+        (rest, 0)
+    } else {
+        let sign_at = value.rfind(['+', '-'])?;
+        let (rest, offset) = value.split_at(sign_at);
+        let sign = if offset.starts_with('-') { -1 } else { 1 };
+        let digits = offset[1..].replacen(':', "", 1);
+        let (hours, minutes) = match digits.len() {
+            2 => (&digits[..2], "00"),
+            4 if !offset[1..].contains(':') || offset.as_bytes()[3] == b':' => {
+                (&digits[..2], &digits[2..])
+            }
+            _ => return None,
+        };
+        if !(hours.bytes().all(|b| b.is_ascii_digit())
+            && minutes.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
+        let total = hours.parse::<i64>().ok()? * 60 + minutes.parse::<i64>().ok()?;
+        (rest, sign * total)
+    };
+    let (clock, fraction) = match rest.find(['.', ',']) {
+        Some(at) => {
+            let fraction = &rest[at + 1..];
+            if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (&rest[..at], fraction)
+        }
+        None => (rest, ""),
+    };
+    let clock = clock.replacen(' ', "T", 1);
+    let naive = ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"]
+        .iter()
+        .find_map(|format| chrono::NaiveDateTime::parse_from_str(&clock, format).ok())?;
+    if offset_minutes.abs() >= 24 * 60 {
+        return None;
+    }
+    let utc = naive.checked_sub_signed(chrono::TimeDelta::minutes(offset_minutes))?;
+    Some(format!(
+        "{}.{}",
+        utc.format("%Y-%m-%dT%H:%M:%S"),
+        fraction.trim_end_matches('0')
+    ))
 }
 
 /// Which phase-1 artifacts phase 2 should consolidate.
@@ -477,5 +530,35 @@ mod tests {
         assert_eq!(next.removed[0].rollout_id, "r1");
 
         client.delete(session).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod utc_order_tests {
+    use super::updated_at_sort_key;
+
+    #[test]
+    fn offset_timestamps_sort_by_utc_instant() {
+        for (older, newer) in [
+            ("2025-03-01T00:00:00Z", "2025-03-02T00:00:00Z"),
+            ("2026-11-17T03:30:00+00:00", "2026-11-16T23:30:00-05:00"),
+            ("2026-11-17T03:30:00.1Z", "2026-11-16T23:30:00.1-05:00"),
+            ("2026-11-17T03:30:00+0000", "2026-11-16T23:30:00-0500"),
+            (
+                "2026-11-17T03:30:00.123456001Z",
+                "2026-11-17T03:30:00.123456002Z",
+            ),
+        ] {
+            assert!(
+                updated_at_sort_key(older) < updated_at_sort_key(newer),
+                "{older} < {newer}"
+            );
+        }
+        assert_eq!(
+            updated_at_sort_key("2026-11-16T23:30:00.500-05:00").1,
+            "2026-11-17T04:30:00.5"
+        );
+        assert_eq!(updated_at_sort_key("not a date").1, "not a date");
+        assert_eq!(updated_at_sort_key("unknown"), (0, String::new()));
     }
 }

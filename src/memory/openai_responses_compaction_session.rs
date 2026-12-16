@@ -265,7 +265,7 @@ async fn clear_add_restore(
         Ok(()) => Ok(()),
         Err(error) => {
             if cleared {
-                restore_history(&store, previous, &error, true).await;
+                restore_history(&store, previous, &error, None).await;
             } else {
                 restore_after_failed_clear(&store, max_rollback_items, previous, &error).await;
             }
@@ -296,20 +296,33 @@ async fn restore_after_failed_clear(
     if current == previous {
         return;
     }
-    restore_history(store, previous, clear_error, false).await;
+    restore_history(store, previous, clear_error, Some(current)).await;
 }
 
-/// Put `previous` back, optionally clearing what is stored first. Failures are logged and never
-/// replace the error that triggered the recovery.
+/// Put `previous` back. With no `surviving` items the store is cleared first; otherwise the clear
+/// just failed part-way, so the prefix that still matches `previous` is kept, only the divergent
+/// tail is popped, and the rest of `previous` is re-added after it, keeping the order. Failures
+/// are logged and never replace the error that triggered the recovery.
 async fn restore_history(
     store: &Arc<dyn Session>,
-    previous: Vec<InputItem>,
+    mut previous: Vec<InputItem>,
     cause: &AgentsError,
-    clear_first: bool,
+    surviving: Option<Vec<InputItem>>,
 ) {
     let outcome = async {
-        if clear_first {
-            store.clear_session().await?;
+        match surviving {
+            None => store.clear_session().await?,
+            Some(surviving) => {
+                let prefix = surviving
+                    .iter()
+                    .zip(&previous)
+                    .take_while(|(current, previous)| current == previous)
+                    .count();
+                for _ in prefix..surviving.len() {
+                    store.pop_item().await?;
+                }
+                previous.drain(..prefix);
+            }
         }
         if !previous.is_empty() {
             store.add_items(previous).await?;
@@ -578,7 +591,7 @@ impl OpenAIResponsesCompactionSession {
         Ok(())
     }
 
-    /// Wrap `underlying`, compacting with `gpt-4.1` and a client built from the environment.
+    /// Wrap `underlying`, compacting with `gpt-6-luna` and a client built from the environment.
     ///
     /// Rejects a store that manages its own history on the provider's servers, such as
     /// [`crate::memory::OpenAIConversationsSession`]: compaction rewrites stored items, which
@@ -594,7 +607,7 @@ impl OpenAIResponsesCompactionSession {
             view: std::sync::RwLock::new(None),
             client: crate::models::get_default_openai_client()
                 .unwrap_or_else(OpenAIClient::from_env),
-            model: "gpt-4.1".to_string(),
+            model: "gpt-6-luna".to_string(),
             compaction_mode: CompactionMode::Auto,
             should_trigger: Arc::new(default_should_trigger_compaction),
             max_rollback_items: None,

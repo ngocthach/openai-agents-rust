@@ -34,13 +34,26 @@ fn model_lookup_key(model: &str) -> String {
 /// Unknown models return `None`, which makes [`Compaction`] fall back to
 /// [`DEFAULT_COMPACT_THRESHOLD`].
 pub fn context_window_for_model(model: &str) -> Option<u64> {
+    const GPT6: u64 = 1_050_000;
     const ONE_M: u64 = 1_047_576;
     const FOUR_HUNDRED_K: u64 = 400_000;
     const TWO_HUNDRED_K: u64 = 200_000;
     const ONE_TWENTY_EIGHT_K: u64 = 128_000;
 
     let key = model_lookup_key(model);
-    let families: [(&[&str], u64); 4] = [
+    let families: [(&[&str], u64); 5] = [
+        (
+            &[
+                "gpt6astra",
+                "gpt6sol",
+                "gpt6luna",
+                "gpt61sol",
+                "gpt61terra",
+                "gpt62astra",
+                "gpt62sol",
+            ],
+            GPT6,
+        ),
         (
             &[
                 "gpt54",
@@ -237,6 +250,43 @@ mod tests {
         );
         let fixed = Compaction::new().with_policy(CompactionPolicy::Static { threshold: 10 });
         assert_eq!(fixed.resolve_policy(Some("gpt-5.5")).threshold(), 10);
+        assert_eq!(fixed.resolve_policy(Some("gpt-6.2-sol")).threshold(), 10);
+    }
+
+    #[test]
+    fn knows_the_gpt_6_context_windows() {
+        let compaction = Compaction::new();
+        assert_eq!(
+            compaction
+                .resolve_policy(Some("openai/gpt-6.2-sol"))
+                .threshold(),
+            945_000
+        );
+        assert_eq!(
+            compaction.resolve_policy(Some("gpt-5.6-sol")).threshold(),
+            942_818
+        );
+        for model in [
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+        ] {
+            assert_eq!(context_window_for_model(model), Some(1_050_000), "{model}");
+        }
+        assert_eq!(context_window_for_model("gpt-6.2-unknown"), None);
+        // An explicit dynamic policy keeps its own window.
+        let explicit = Compaction::new().with_policy(CompactionPolicy::Dynamic {
+            context_window: 400_000,
+            fraction: 0.5,
+        });
+        assert_eq!(
+            explicit.resolve_policy(Some("gpt-6.2-sol")).threshold(),
+            200_000
+        );
     }
 
     #[test]

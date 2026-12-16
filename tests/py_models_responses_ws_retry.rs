@@ -28,6 +28,7 @@ fn advice(error: &AgentsError, stream: bool, previous: Option<&str>) -> Option<M
             stream,
             previous_response_id: previous,
             conversation_id: None,
+            has_hosted_mcp: false,
         },
     )
 }

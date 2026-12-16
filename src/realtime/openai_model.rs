@@ -735,8 +735,14 @@ impl RealtimeModel for OpenAIRealtimeWebSocketModel {
                 // response while this one is still being created.
                 if let Err(problem) = validate_client_event(&message) {
                     // Python drops a raw message that is not a client event and carries on.
-                    log_model_action_error("Failed to convert raw message", &message);
-                    crate::logger::log_model_action_debug("Raw message rejected", &problem);
+                    crate::logger::log_model_and_tool_action_error(
+                        "Failed to convert raw message",
+                        &message,
+                    );
+                    crate::logger::log_model_and_tool_action_debug(
+                        "Raw message rejected",
+                        &problem,
+                    );
                     return Ok(());
                 }
                 if message.get("type").and_then(Value::as_str) == Some("response.create") {
@@ -1362,6 +1368,14 @@ impl WsInner {
                 .clone()
         };
         let response_scoped = interrupt.response_id.as_deref();
+        // Playback and received audio can advance independently during the awaits below.
+        let last_audio_item = {
+            self.state
+                .lock()
+                .expect("realtime model poisoned")
+                .audio
+                .last_audio_item()
+        };
 
         let mut source_items: Vec<(String, usize)> = Vec::new();
         if let Some(response_id) = response_scoped {
@@ -1410,14 +1424,28 @@ impl WsInner {
             }
         }
 
+        if response_scoped.is_none()
+            && let Some(item) = position.audio_item()
+        {
+            // An unscoped interrupt stops the item playing now, and only that one.
+            source_items = vec![item];
+        }
+
         let interrupted_item = match (position.item_id.clone(), position.elapsed_ms) {
             (Some(item_id), Some(elapsed_ms)) => Some((item_id, elapsed_ms)),
             _ => {
-                log::debug!(target: crate::logger::LOG_TARGET,
-                    "Skipping realtime interrupt; item id {:?}, elapsed ms {:?}",
-                    position.item_id,
-                    position.elapsed_ms
-                );
+                if crate::debug::dont_log_model_data() {
+                    log::debug!(target: crate::logger::LOG_TARGET,
+                        "Skipping realtime interrupt; playback position is unavailable"
+                    );
+                } else {
+                    log::debug!(target: crate::logger::LOG_TARGET,
+                        "Skipping realtime interrupt; item id {}, elapsed ms {:?}, content index {:?}",
+                        position.item_id.as_deref().map_or("None".to_string(), item_id_for_log),
+                        position.elapsed_ms,
+                        position.content_index
+                    );
+                }
                 None
             }
         };
@@ -1451,12 +1479,15 @@ impl WsInner {
                         .await
                         .err();
                 } else {
-                    log::debug!(target: crate::logger::LOG_TARGET,
-                        "Skipping realtime truncate; playback of {item_id} appears complete"
-                    );
+                    log_playback_complete(&item_id, elapsed_ms, content_index, max_audio_ms);
                 }
-            } else {
+            } else if crate::debug::dont_log_model_data() {
                 log::debug!(target: crate::logger::LOG_TARGET, "Skipping realtime truncate; elapsed ms is negative");
+            } else {
+                log::debug!(target: crate::logger::LOG_TARGET,
+                    "Skipping realtime truncate; elapsed ms is negative. Item id {}, elapsed ms {elapsed_ms}, content index {content_index}",
+                    item_id_for_log(&item_id)
+                );
             }
         }
 
@@ -1465,7 +1496,11 @@ impl WsInner {
                 let mut state = self.state.lock().expect("realtime model poisoned");
                 match response_scoped {
                     Some(response_id) => state.audio.on_response_interrupted(response_id),
-                    None => state.audio.on_interrupted(),
+                    // Audio of a newer item that arrived meanwhile is not the one interrupted.
+                    None if state.audio.last_audio_item() == last_audio_item => {
+                        state.audio.on_interrupted();
+                    }
+                    None => {}
                 }
             }
             if let Some(tracker) = playback_tracker.as_deref() {
@@ -1478,9 +1513,7 @@ impl WsInner {
                             .unwrap_or_default(),
                     )
                 });
-                let still_ours = response_scoped.is_none()
-                    || latest.is_some_and(|item| source_items.contains(&item));
-                if still_ours {
+                if latest.is_some_and(|item| source_items.contains(&item)) {
                     tracker.on_interrupted();
                 }
             }
@@ -1499,13 +1532,24 @@ impl WsInner {
             return self.cancel_response(interrupt.response_id.as_deref()).await;
         }
 
-        if let Some(response_id) = &interrupt.response_id {
-            self.state
-                .lock()
-                .expect("realtime model poisoned")
-                .interrupted_audio_response_ids
-                .insert(response_id.clone());
-        }
+        // A manual interrupt (forced cancel, no response named) stops the response in flight:
+        // mark it before playback listeners run, since they can yield while more of its audio
+        // arrives or the next response starts.
+        let manual = interrupt.force_response_cancel && interrupt.response_id.is_none();
+        let marked_response_id = {
+            let mut state = self.state.lock().expect("realtime model poisoned");
+            let response_id = if manual {
+                state.ongoing_response_id.clone()
+            } else {
+                interrupt.response_id.clone()
+            };
+            if let Some(response_id) = &response_id {
+                state
+                    .interrupted_audio_response_ids
+                    .insert(response_id.clone());
+            }
+            response_id
+        };
 
         let playback_error = self.interrupt_audio_playback(interrupt).await.err();
 
@@ -1518,7 +1562,16 @@ impl WsInner {
             };
             // Without server-side cancellation the response keeps producing audio, so stop it
             // here; `cancel_response` decides whether a cancel may actually go out.
-            if interrupt.force_response_cancel || !automatic {
+            // A manual interrupt cancels only the response it marked; a newer one that started
+            // meanwhile keeps playing.
+            let still_current = !manual || {
+                self.state
+                    .lock()
+                    .expect("realtime model poisoned")
+                    .ongoing_response_id
+                    == marked_response_id
+            };
+            if (interrupt.force_response_cancel || !automatic) && still_current {
                 let cancel_error = self
                     .cancel_response(interrupt.response_id.as_deref())
                     .await
@@ -1584,7 +1637,10 @@ impl WsInner {
         ) && event.pointer("/item/type").and_then(Value::as_str)
             == Some("message");
         if !converted_without_validation && let Err(problem) = validate_server_event(&event) {
-            log_model_action_error("Failed to validate server event", &event);
+            crate::logger::log_model_and_tool_action_error(
+                "Failed to validate server event",
+                &event,
+            );
             self.emit(RealtimeModelEvent::Error {
                 error: json!({
                     "message": problem,
@@ -1864,8 +1920,11 @@ impl WsInner {
             let playback_complete =
                 max_audio_ms.is_some_and(|max_ms| truncated_ms >= max_ms) && !owns_audio;
             if playback_complete {
-                log::debug!(target: crate::logger::LOG_TARGET,
-                    "Skipping realtime truncate; playback of {playback_item_id} appears complete"
+                log_playback_complete(
+                    playback_item_id,
+                    elapsed_ms,
+                    playback_content_index,
+                    max_audio_ms,
                 );
             } else {
                 if let Some(max_ms) = max_audio_ms {
@@ -1947,6 +2006,11 @@ impl WsInner {
             (state.tracing.clone(), state.model.clone())
         };
         let Some(tracing) = tracing else { return };
+        // Globally disabled tracing (by `set_tracing_disabled` or the environment) keeps the
+        // server from tracing the session too.
+        if crate::tracing::provider().is_disabled() {
+            return;
+        }
         let Some(value) = tracing.to_session_value() else {
             return;
         };
@@ -2194,6 +2258,33 @@ fn convert_usage(usage: &Value) -> Option<RealtimeModelEvent> {
     })
 }
 
+/// An item ID as a debug log shows it: its first 128 characters, with control, line-separator
+/// and non-ASCII characters escaped so the ID cannot forge or split a log line.
+fn item_id_for_log(item_id: &str) -> String {
+    let head: String = item_id.chars().take(128).collect();
+    format!("'{}'", head.escape_default())
+}
+
+/// The debug line for a truncate skipped because the item finished playing; the item ID and
+/// timings are model data.
+fn log_playback_complete(
+    item_id: &str,
+    elapsed_ms: f64,
+    content_index: usize,
+    max_audio_ms: Option<i64>,
+) {
+    if crate::debug::dont_log_model_data() {
+        log::debug!(target: crate::logger::LOG_TARGET,
+            "Skipping realtime truncate; playback appears complete"
+        );
+    } else {
+        log::debug!(target: crate::logger::LOG_TARGET,
+            "Skipping realtime truncate; playback appears complete. Item id {}, elapsed ms {elapsed_ms}, content index {content_index}, audio length ms {max_audio_ms:?}",
+            item_id_for_log(item_id)
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2262,7 +2353,7 @@ mod tests {
         assert_eq!(payload["audio"]["output"]["format"]["type"], "audio/pcm");
         assert_eq!(
             payload["audio"]["input"]["transcription"]["model"],
-            "gpt-4o-mini-transcribe"
+            "gpt-live-transcribe"
         );
         assert_eq!(
             payload["audio"]["input"]["turn_detection"]["type"],

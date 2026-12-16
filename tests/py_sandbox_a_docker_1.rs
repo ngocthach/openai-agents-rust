@@ -355,31 +355,10 @@ async fn create_names_a_volume_after_the_session_and_carries_the_driver_options(
     );
 }
 
-/// Python: `test_docker_create_container_grants_sys_admin_for_s3_files_mount` and
-/// `..._grants_fuse_for_in_container_rclone_mount`. An in-container mount tool needs the
-/// capability at create time, because a capability cannot be added to a running container.
+/// A Docker volume is attached by the runtime, so the container is created without any
+/// capability, device or security option.
 #[tokio::test]
-async fn create_grants_only_the_privileges_an_in_container_mount_needs() {
-    let fuse = FakeDocker::new();
-    let client = DockerSandboxClient::new().with_runner(fuse.clone());
-    let manifest = Manifest::new().with_entry(
-        "data",
-        Entry::mount(Mount::new(Arc::new(ConfiguredMountStrategy::rclone(
-            S3Mount::new("bucket"),
-        )))),
-    );
-
-    client.create(Some(manifest)).await.expect("create");
-
-    let argv = fuse.first("create");
-    assert_eq!(values_for(&argv, "--device"), vec!["/dev/fuse"]);
-    assert_eq!(values_for(&argv, "--cap-add"), vec!["SYS_ADMIN"]);
-    assert_eq!(
-        values_for(&argv, "--security-opt"),
-        vec!["apparmor:unconfined"]
-    );
-
-    // A Docker volume is attached by the runtime, so the container needs nothing extra.
+async fn create_grants_no_mount_privileges() {
     let volume = FakeDocker::new();
     let client = DockerSandboxClient::new().with_runner(volume.clone());
     client
@@ -389,22 +368,23 @@ async fn create_grants_only_the_privileges_an_in_container_mount_needs() {
         .await
         .expect("create");
     let argv = volume.first("create");
-    assert!(values_for(&argv, "--cap-add").is_empty(), "{argv:?}");
-    assert!(values_for(&argv, "--device").is_empty(), "{argv:?}");
+    for flag in ["--cap-add", "--device", "--security-opt", "--privileged"] {
+        assert!(!argv.iter().any(|arg| arg == flag), "{flag}: {argv:?}");
+    }
 }
 
 /// Python: `test_docker_create_preserves_compatible_host_grants_and_storage`, all four
 /// parametrizations. A compatible combination is created, not refused.
 #[tokio::test]
 async fn create_preserves_compatible_host_grants_and_storage() {
-    // (storage, explicit host path, read-only, expects SYS_ADMIN, expects a volume)
-    let cases: [(&str, bool, bool, bool, bool); 4] = [
-        ("none", true, true, false, false),
-        ("in-container", true, false, true, false),
-        ("in-container", false, true, true, false),
-        ("docker-volume", true, true, false, true),
+    // (storage, explicit host path, read-only)
+    let cases: [(&str, bool, bool); 4] = [
+        ("none", true, true),
+        ("none", true, false),
+        ("none", false, true),
+        ("docker-volume", true, true),
     ];
-    for (storage, explicit_host_path, read_only, expects_sys_admin, expects_volume) in cases {
+    for (storage, explicit_host_path, read_only) in cases {
         let runner = FakeDocker::new();
         let client = DockerSandboxClient::new().with_runner(runner.clone());
         let grant = if explicit_host_path {
@@ -415,16 +395,9 @@ async fn create_preserves_compatible_host_grants_and_storage() {
                 .read_only(read_only)
         };
         let mut manifest = Manifest::new().with_extra_path_grant(grant);
-        manifest = match storage {
-            "in-container" => manifest.with_entry(
-                "data",
-                Entry::mount(Mount::new(Arc::new(ConfiguredMountStrategy::rclone(
-                    S3Mount::new("bucket"),
-                )))),
-            ),
-            "docker-volume" => manifest.with_entry("data", volume_entry("rclone")),
-            _ => manifest,
-        };
+        if storage == "docker-volume" {
+            manifest = manifest.with_entry("data", volume_entry("rclone"));
+        }
 
         client.create(Some(manifest)).await.expect("create");
 
@@ -438,16 +411,14 @@ async fn create_preserves_compatible_host_grants_and_storage() {
             Vec::new()
         };
         assert_eq!(values_for(&argv, "-v"), expected_binds, "{storage}");
-        assert_eq!(
-            !values_for(&argv, "--cap-add").is_empty(),
-            expects_sys_admin,
-            "{storage}"
-        );
+        for flag in ["--cap-add", "--device", "--security-opt", "--privileged"] {
+            assert!(!argv.iter().any(|arg| arg == flag), "{storage}: {flag}");
+        }
         assert_eq!(
             values_for(&argv, "--mount")
                 .iter()
                 .any(|spec| spec.starts_with("type=volume")),
-            expects_volume,
+            storage == "docker-volume",
             "{storage}"
         );
     }
@@ -532,28 +503,31 @@ async fn a_host_grant_overlapping_the_workspace_root_is_refused_before_the_daemo
     }
 }
 
-/// Python: `test_docker_rejects_read_only_host_grant_with_privileged_storage_before_side_effects`
-/// — the refusal happens before anything reaches the daemon, so no container is created and the
-/// persisted state is untouched.
+/// Python: `test_docker_rejects_in_container_storage_before_side_effects` — the refusal happens
+/// before anything reaches the daemon, so no container is created and the persisted state is
+/// untouched.
 #[tokio::test]
-async fn a_read_only_host_grant_with_a_privileged_mount_is_refused_before_side_effects() {
+async fn an_in_container_mount_is_refused_before_side_effects() {
     let runner = FakeDocker::new();
     let client = DockerSandboxClient::new().with_runner(runner.clone());
-    let manifest = Manifest::new()
-        .with_entry(
-            "data",
-            Entry::mount(Mount::new(Arc::new(ConfiguredMountStrategy::rclone(
-                S3Mount::new("bucket"),
-            )))),
-        )
-        .with_extra_path_grant(host_grant("/mnt/shared-data", "/host/shared-data", true));
+    let manifest = Manifest::new().with_entry(
+        "data",
+        Entry::mount(Mount::new(Arc::new(ConfiguredMountStrategy::rclone(
+            S3Mount::new("bucket"),
+        )))),
+    );
 
     let error = client
         .create(Some(manifest.clone()))
         .await
-        .expect_err("a read-only host grant cannot be combined with a privileged mount");
+        .expect_err("Docker cannot run an in-container mount");
     assert_eq!(error.code, ErrorCode::MountConfigInvalid);
-    assert!(error.message.contains("SYS_ADMIN"), "{error}");
+    assert!(
+        error
+            .message
+            .contains("Docker does not support in-container storage mounts"),
+        "{error}"
+    );
     assert!(runner.calls().is_empty(), "{:?}", runner.joined());
 
     // The same refusal on the resume path, equally without touching the daemon.
@@ -563,7 +537,7 @@ async fn a_read_only_host_grant_with_a_privileged_mount_is_refused_before_side_e
     let error = client
         .resume(&state, manifest)
         .await
-        .expect_err("resume refuses the same combination");
+        .expect_err("resume refuses the same mount");
     assert_eq!(error.code, ErrorCode::MountConfigInvalid);
     assert!(runner.calls().is_empty(), "{:?}", runner.joined());
     assert_eq!(state.provider_id.as_deref(), Some("existing-container"));
@@ -596,20 +570,12 @@ async fn path_grant_validation_is_lexical_and_never_probes_the_host() {
 // ----------------------------------------------------------------------------------------------
 
 /// Python: `test_docker_delete_removes_generated_docker_volumes`. The container is removed, and
-/// so is every named volume the manifest generated — but not storage an in-container mount
-/// attached, which has no volume of its own.
+/// so is every named volume the manifest generated.
 #[tokio::test]
 async fn delete_removes_the_container_and_only_the_volumes_it_generated() {
     let runner = FakeDocker::new();
     let client = DockerSandboxClient::new().with_runner(runner.clone());
-    let manifest = Manifest::new()
-        .with_entry("data", volume_entry("rclone"))
-        .with_entry(
-            "in-container",
-            Entry::mount(Mount::new(Arc::new(ConfiguredMountStrategy::rclone(
-                S3Mount::new("bucket"),
-            )))),
-        );
+    let manifest = Manifest::new().with_entry("data", volume_entry("rclone"));
     let session = client.create(Some(manifest)).await.expect("create");
     let session_id = session
         .session_state()
@@ -752,4 +718,25 @@ async fn create_persists_the_configured_labels_on_the_session_state() {
     );
     assert_eq!(state.provider_id.as_deref(), Some("container-1"));
     assert_eq!(state.backend, "docker");
+}
+
+/// Python: `test_docker_alias_move_rejects_before_writing_or_removing`. Docker has no way to
+/// create a file that is private from the moment it exists, so the owner-only stage an alias
+/// move needs is refused before anything reaches the daemon.
+#[tokio::test]
+async fn owner_only_staging_is_refused_before_touching_the_container() {
+    let runner = FakeDocker::new();
+    let client = DockerSandboxClient::new().with_runner(runner.clone());
+    let session = client.create(None).await.expect("create");
+    let calls_before = runner.calls().len();
+
+    let error = session
+        .write_new_private_file("/workspace/.apply_patch-stage.tmp", b"private", None)
+        .await
+        .expect_err("refused");
+    assert!(
+        error.message.contains("owner-only alias staging"),
+        "{error}"
+    );
+    assert_eq!(runner.calls().len(), calls_before, "{:?}", runner.joined());
 }

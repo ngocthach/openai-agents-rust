@@ -874,3 +874,35 @@ async fn responses_stream_with_usage_is_not_double_counted() {
     assert_eq!(usage.requests, 1);
     assert_eq!(usage.total_tokens, 15);
 }
+
+/// Python: `test_routed_any_llm_chat_preserves_explicit_reasoning_effort`: over Chat
+/// Completions, a raw `reasoning_effort` replaces the model name's default effort.
+#[tokio::test]
+async fn routed_chat_preserves_explicit_reasoning_effort() {
+    let (url, captured) = mock_server(vec![Reply::Json(chat_completion("Hello"))]).await;
+    let agent = Agent::<()>::new("test")
+        .with_model_instance(Arc::new(chat_model("openai/gpt-6-astra", &url)));
+    let config = openai_agents_sdk::RunConfig {
+        model_settings: Some(ModelSettings {
+            extra_args: Some(
+                [("reasoning_effort".to_string(), json!("high"))]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..Default::default()
+        }),
+        tracing_disabled: true,
+        ..Default::default()
+    };
+    let result = Runner::run_with_options(
+        &agent,
+        "hi",
+        openai_agents_sdk::RunOptions::new(()).run_config(config),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(result.final_output_text().as_deref(), Some("Hello"));
+    let body = captured.lock().unwrap()[0].body.clone();
+    assert_eq!(body["reasoning_effort"], "high", "{body}");
+}

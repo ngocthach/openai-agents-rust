@@ -2,7 +2,7 @@
 //! neither resends nor skips deltas. Port of
 //! `agents.run_internal.oai_conversation.OpenAIServerConversationTracker`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use serde_json::Value;
 
@@ -111,11 +111,16 @@ pub struct ServerConversationTracker {
     /// Whether reasoning item ids are removed before items are sent. A reasoning item sent
     /// without its id is recognised as delivered when it comes up again with the id.
     omit_reasoning_item_ids: bool,
-    /// The items the next model call was prepared with, in order: each one's fingerprint and,
-    /// for an admitted input occurrence, its id. A call's delivered items are matched back to
-    /// these by content, first match first, since a `call_model_input_filter` may rebuild them.
-    /// Mirrors `prepared_item_sources_by_fingerprint`.
-    prepared_sources: Vec<(String, Option<String>)>,
+    /// The items the next model call was prepared with, keyed by fingerprint: for each, the
+    /// occurrences in order, carrying the input id of an admitted input occurrence. A call's
+    /// delivered items are matched back to these by content, first match first, since a
+    /// `call_model_input_filter` may rebuild them. Keyed so that a large batch is matched in
+    /// linear time. Mirrors `prepared_item_sources_by_fingerprint`.
+    prepared_sources: HashMap<String, VecDeque<Option<String>>>,
+    /// The initial input of a chain this run started fresh, while the server is known to hold
+    /// nothing else from before it: the guard of a later handoff can then rebuild the whole
+    /// history locally. Port of `handoff_input_digest`.
+    handoff_input: Option<Vec<InputItem>>,
 }
 
 impl ServerConversationTracker {
@@ -128,6 +133,32 @@ impl ServerConversationTracker {
     /// The durable half of the tracker, for `RunState`.
     pub fn state(&self) -> ServerConversationState {
         self.state.clone()
+    }
+
+    /// Record, before the initial input is first sent, that a `fresh` chain starts from
+    /// `original_input`. A later rewrite of that input cannot remove the original from the
+    /// server chain, so it forgets the record.
+    pub(crate) fn track_handoff_input(&mut self, original_input: &[InputItem], fresh: bool) {
+        if self
+            .handoff_input
+            .as_deref()
+            .is_some_and(|known| known != original_input)
+        {
+            self.handoff_input = None;
+        }
+        if fresh && !self.sent_initial_input {
+            self.handoff_input = Some(original_input.to_vec());
+        }
+    }
+
+    /// The server chain may now hold content this run cannot rebuild.
+    pub(crate) fn forget_handoff_input(&mut self) {
+        self.handoff_input = None;
+    }
+
+    /// Whether the run can rebuild everything the server chain holds.
+    pub(crate) fn handoff_input_known(&self) -> bool {
+        self.handoff_input.is_some()
     }
 
     /// Whether the run input has been offered to the model.
@@ -335,10 +366,15 @@ impl ServerConversationTracker {
     /// occurrences it delivered. Each entry is the item and, for an admitted input occurrence,
     /// its id.
     pub fn set_prepared_input(&mut self, items: &[(InputItem, Option<String>)]) {
-        self.prepared_sources = items
-            .iter()
-            .filter_map(|(item, id)| fingerprint(&item.0, false).map(|fp| (fp, id.clone())))
-            .collect();
+        self.prepared_sources.clear();
+        for (item, id) in items {
+            if let Some(fp) = fingerprint(&item.0, false) {
+                self.prepared_sources
+                    .entry(fp)
+                    .or_default()
+                    .push_back(id.clone());
+            }
+        }
     }
 
     /// Record the items a successful model call delivered. Port of `mark_input_as_sent` (and
@@ -352,9 +388,7 @@ impl ServerConversationTracker {
             }
             if let Some(fp) = fingerprint(&item.0, false) {
                 // The delivered item stands for the first prepared item with its content.
-                if let Some(index) = prepared.iter().position(|(source, _)| *source == fp)
-                    && let (_, Some(input_id)) = prepared.remove(index)
-                {
+                if let Some(Some(input_id)) = prepared.get_mut(&fp).and_then(VecDeque::pop_front) {
                     self.state.accepted_input_ids.insert(input_id);
                 }
                 self.state.sent_item_fingerprints.insert(fp.clone());

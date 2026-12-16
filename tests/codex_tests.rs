@@ -555,7 +555,7 @@ async fn codex_tool_reports_a_failed_turn_to_the_model() {
     let outputs = tool_outputs(&result.new_items);
     assert_eq!(
         outputs[0].as_str(),
-        Some("An error occurred while running the tool. Please try again.")
+        Some("An error occurred while running the tool.")
     );
 }
 

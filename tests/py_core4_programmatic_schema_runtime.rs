@@ -491,7 +491,7 @@ async fn runner_validates_only_user_output_after_late_tool_timeout() {
     // Python monkeypatches `asyncio.wait_for` so the deadline fires after the task settles. The
     // observable path is the tool's own RuntimeError reaching the formatter: the default text
     // for a direct tool, and a schema check on the custom failure text otherwise.
-    let expected_error = "An error occurred while running the tool. Please try again.";
+    let expected_error = "An error occurred while running the tool.";
     for custom_failure in [false, true] {
         let mut tool = FunctionTool::new(
             "lookup_inventory",

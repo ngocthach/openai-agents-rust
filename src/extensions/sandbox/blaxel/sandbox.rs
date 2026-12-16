@@ -533,6 +533,25 @@ impl BlaxelConnection {
                 ),
             ));
         }
+        // The reply can still report a failure, or a writable mount where read-only was asked
+        // for; either is refused rather than leaving the workspace with the wrong drive. A reply
+        // that does not say is taken as given, as older drive APIs return no mode.
+        let reply: Value = response.json().await.unwrap_or(Value::Null);
+        let refused = |reason: &str| {
+            Err(SandboxError::new(
+                ErrorCode::MountFailed,
+                format!("blaxel drive mount at `{mount_path}` failed: {reason}"),
+            ))
+        };
+        if reply.get("success") == Some(&Value::Bool(false)) {
+            return refused("the drive mount API reported failure");
+        }
+        let read_only = reply.get("readOnly").or_else(|| reply.get("read_only"));
+        if body.get("readOnly") == Some(&Value::Bool(true))
+            && read_only == Some(&Value::Bool(false))
+        {
+            return refused("the drive mount API reported a writable mount");
+        }
         Ok(())
     }
 
@@ -1709,6 +1728,9 @@ impl SandboxSession for BlaxelSandboxSession {
             .with_context("reason", "unsafe_or_invalid_tar")
             .with_context("detail", error.message.clone())
         })?;
+        // Restored files never regain setuid or setgid in the backend.
+        let prepared = crate::sandbox::archive::prepare_tar_bytes_for_hydration(archive)?;
+        let archive: &[u8] = &prepared;
         let tar_path = self.tar_path("hydrate");
         let write_error = |error: SandboxError| {
             if error.code == ErrorCode::WorkspaceArchiveWriteError {

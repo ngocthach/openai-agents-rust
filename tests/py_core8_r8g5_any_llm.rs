@@ -458,6 +458,54 @@ async fn reasoning_objects_are_flattened_to_their_content() {
     assert_eq!(text, "Plaintext reasoning");
 }
 
+/// `test_any_llm_stream_skips_empty_reasoning_blocks`: a reasoning object with empty content,
+/// as sent when a thinking block starts, adds no delta and no text.
+#[tokio::test]
+async fn empty_reasoning_blocks_are_skipped() {
+    let chunk = |delta: Value| {
+        json!({
+            "id": "chunk-id", "created": 1, "model": "fake", "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": delta}]
+        })
+    };
+    let mut chunks: Vec<Value> = ["", "content", "", " matters"]
+        .into_iter()
+        .map(|text| chunk(json!({"reasoning": {"content": text}})))
+        .collect();
+    chunks.push(chunk(json!({"content": "done"})));
+    chunks.push(json!({
+        "id": "chunk-id", "created": 1, "model": "fake", "object": "chat.completion.chunk",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+    }));
+    let (url, _captured) = mock_server(vec![Reply::Sse(chunks)]).await;
+    let model = chat_model("anthropic/test-model", &url);
+
+    let (events, error) = collect_stream(&model, request_with(ModelSettings::default())).await;
+
+    assert!(error.is_none(), "{error:?}");
+    let deltas: Vec<&str> = events
+        .iter()
+        .filter(|e| e["type"] == "response.reasoning_text.delta")
+        .filter_map(|e| e["delta"].as_str())
+        .collect();
+    assert_eq!(deltas, ["content", " matters"]);
+    let completed = events
+        .iter()
+        .find(|e| e["type"] == "response.completed")
+        .expect("a completed event");
+    let reasoning: Vec<&Value> = completed["response"]["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "reasoning")
+        .collect();
+    assert_eq!(reasoning.len(), 1);
+    assert_eq!(
+        reasoning[0]["content"],
+        json!([{"type": "reasoning_text", "text": "content matters"}])
+    );
+}
+
 /// A server that sends the first SSE frame, then keeps the socket open and reports when the
 /// client closes it.
 async fn hanging_stream_server(

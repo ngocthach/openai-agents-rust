@@ -692,7 +692,7 @@ fn worker_protocol_keeps_original_traversal_for_user_scoped_removal() {
                 &fs,
                 &[
                     json!({"operation": "bind", "paths": ["/workspace"]}),
-                    json!({"operation": "inspect", "path": original}),
+                    json!({"operation": "inspect", "path": original, "max_cpu_seconds": 10}),
                 ],
             );
             assert_eq!(
@@ -762,7 +762,8 @@ fn worker_preserves_workspace_alias_permissions_and_bound_identity() {
             &fs,
             &[
                 json!({"operation": "bind", "paths": [alias]}),
-                json!({"operation": "inspect", "path": original, "workspace_root": alias}),
+                json!({"operation": "inspect", "path": original, "workspace_root": alias,
+                       "max_cpu_seconds": 10}),
                 json!({"operation": "remove", "user": "developer",
                        "max_entry_visits": 100_000, "max_cpu_seconds": 10}),
             ],
@@ -1352,4 +1353,31 @@ fn host_filesystem_binds_and_validates_real_roots() {
     // The filesystem root can never be bound.
     let error = bind_paths(&fs, &["/".to_string()]).unwrap_err();
     assert_eq!(error, WorkerError::value("filesystem_root"));
+}
+
+/// Path inspection runs under the removal's CPU budget, so a request without one is refused
+/// before anything is resolved.
+#[test]
+fn inspect_without_a_cpu_budget_is_refused() {
+    let fs = ProtocolFs {
+        canonical_root: "/workspace/shared",
+        repoint_to: None,
+        bound: Mutex::new(false),
+        current_user: Arc::new(Mutex::new("root")),
+        original: "/workspace/build",
+        selected: "/workspace/shared/build",
+        exists: true,
+        accessible: true,
+        removed: Mutex::new(Vec::new()),
+        closed: Arc::default(),
+    };
+    let responses = serve_lines(
+        &fs,
+        &[
+            json!({"operation": "bind", "paths": ["/workspace"]}),
+            json!({"operation": "inspect", "path": "/workspace/build"}),
+        ],
+    );
+    assert_eq!(responses[1]["ok"], false, "{responses:?}");
+    assert_eq!(responses[1]["reason"], "ValueError", "{responses:?}");
 }

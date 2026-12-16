@@ -416,27 +416,55 @@ fn join_sandbox_path(dir: &str, name: &str) -> SandboxResult<String> {
 
 async fn read_host_file(src: &Path) -> SandboxResult<Vec<u8>> {
     read_host_file_nofollow(src).await.map_err(|e| {
-        SandboxError::new(
+        let error = SandboxError::new(
             ErrorCode::LocalFileReadError,
             format!("Failed to read host file `{}`: {e}", src.display()),
-        )
+        );
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            let child = src
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            error
+                .with_context("reason", "path_changed_during_copy")
+                .with_context("child", child)
+        } else {
+            error
+        }
     })
 }
 
-/// Read a host file without ever following a symlink at its final component.
+/// Read a host file without ever following a symlink at its final component, and without
+/// waiting on anything but a regular file.
 ///
 /// This is the part of Python's out-of-process `O_DIRECTORY|O_NOFOLLOW` fd-walk worker that
 /// actually protects data: the directory scan already classifies entries without following
 /// links, but between the scan and the read a concurrent process could replace a regular file
 /// with a link to something outside the source tree. Opening with `O_NOFOLLOW` makes that
-/// substitution fail with `ELOOP` instead of copying the target into the sandbox.
+/// substitution fail with `ELOOP` instead of copying the target into the sandbox. The open is
+/// non-blocking and the opened descriptor must be a regular file, so a named pipe swapped in
+/// is refused (as `InvalidData`) instead of blocking the import while it waits for a writer.
 #[cfg(unix)]
 async fn read_host_file_nofollow(src: &Path) -> std::io::Result<Vec<u8>> {
+    use rustix::fs::{Mode, OFlags, open};
     use tokio::io::AsyncReadExt as _;
 
-    let mut options = tokio::fs::OpenOptions::new();
-    options.read(true).custom_flags(libc_o_nofollow());
-    let mut file = options.open(src).await?;
+    let fd = open(
+        src,
+        OFlags::RDONLY
+            .union(OFlags::NOFOLLOW)
+            .union(OFlags::NONBLOCK)
+            .union(OFlags::CLOEXEC),
+        Mode::empty(),
+    )?;
+    let file = std::fs::File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "path_changed_during_copy",
+        ));
+    }
+    let mut file = tokio::fs::File::from_std(file);
     let mut contents = Vec::new();
     file.read_to_end(&mut contents).await?;
     Ok(contents)
@@ -445,34 +473,6 @@ async fn read_host_file_nofollow(src: &Path) -> std::io::Result<Vec<u8>> {
 #[cfg(not(unix))]
 async fn read_host_file_nofollow(src: &Path) -> std::io::Result<Vec<u8>> {
     tokio::fs::read(src).await
-}
-
-/// `O_NOFOLLOW`, which is the same value on every platform this crate builds for on unix.
-#[cfg(unix)]
-const fn libc_o_nofollow() -> i32 {
-    #[cfg(target_os = "linux")]
-    {
-        0o400000
-    }
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    {
-        0x0100
-    }
-    #[cfg(any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
-    {
-        0x0100
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    )))]
-    {
-        0
-    }
 }
 
 /// The directory host sources are confined to by default: the process working directory.

@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value, json};
 
 use super::{
-    CURRENT_SCHEMA_VERSION, ProcessedResponseSnapshot, RunState, ToolInvocationRecord,
-    ToolRunSnapshot,
+    CURRENT_SCHEMA_VERSION, MCP_APPROVAL_SCHEMA_VERSION, ProcessedResponseSnapshot, RunState,
+    ToolInvocationRecord, ToolRunSnapshot,
 };
 use crate::error::{AgentsError, Result};
 use crate::guardrail::{GuardrailFunctionOutput, InputGuardrailResult, OutputGuardrailResult};
@@ -24,15 +24,18 @@ use crate::usage::Usage;
 
 /// Schema versions this crate can read, oldest first. Mirrors Python's
 /// `SUPPORTED_SCHEMA_VERSIONS`.
-pub const SUPPORTED_SCHEMA_VERSIONS: [&str; 22] = [
+///
+/// 1.23 and 1.24 are absent on purpose: the Python 1.0 preview line gave them other meanings.
+pub const SUPPORTED_SCHEMA_VERSIONS: [&str; 26] = [
     "1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8", "1.9", "1.10", "1.11", "1.12",
-    "1.13", "1.14", "1.15", "1.16", "1.17", "1.18", "1.19", "1.20", "1.21",
+    "1.13", "1.14", "1.15", "1.16", "1.17", "1.18", "1.19", "1.20", "1.21", "1.22", "1.25", "1.26",
+    "1.27",
 ];
 
 /// A one-line historical summary of every supported schema version, oldest first. Mirrors
 /// Python's `SCHEMA_VERSION_SUMMARIES`: every schema bump adds one entry here, and the keys are
 /// exactly [`SUPPORTED_SCHEMA_VERSIONS`].
-pub const SCHEMA_VERSION_SUMMARIES: [(&str, &str); 22] = [
+pub const SCHEMA_VERSION_SUMMARIES: [(&str, &str); 26] = [
     (
         "1.0",
         "Initial RunState snapshot format for HITL pause/resume flows.",
@@ -121,6 +124,22 @@ pub const SCHEMA_VERSION_SUMMARIES: [(&str, &str); 22] = [
         "1.21",
         "Makes duplicate-agent identity independent of mutable hook instance state.",
     ),
+    (
+        "1.22",
+        "Records current-response ownership for approvals propagated from nested agent tools.",
+    ),
+    (
+        "1.25",
+        "Requires the handoff input guardrail opt-in again when resuming a protected run.",
+    ),
+    (
+        "1.26",
+        "Preserves exact tool decisions independently of the default for undecided calls.",
+    ),
+    (
+        "1.27",
+        "Requires local MCP approval policies and binds calls to discovered tool definitions.",
+    ),
 ];
 
 /// The first schema that may carry Programmatic Tool Calling items.
@@ -183,8 +202,8 @@ pub(super) fn validate_schema_version(value: &Value) -> Result<String> {
         let mut supported = SUPPORTED_SCHEMA_VERSIONS.to_vec();
         supported.sort_unstable();
         return Err(AgentsError::user(format!(
-            "Run state schema version is not supported. Supported versions are: {}. New \
-             snapshots are written as version {CURRENT_SCHEMA_VERSION}.",
+            "Run state schema version is not supported. Supported versions are: {}. The latest \
+             supported version is {MCP_APPROVAL_SCHEMA_VERSION}.",
             supported.join(", ")
         )));
     }
@@ -334,7 +353,111 @@ pub(super) fn validate_envelope(value: &Value, version: &str) -> Result<()> {
     }
     validate_pending_session_write(value, version)?;
     validate_terminal_marker(value, version)?;
+    validate_saved_run_state_versions(value)?;
     Ok(())
+}
+
+/// Every saved run in the envelope: the run itself and, recursively, each nested agent-tool
+/// run it carries (Python's `agent_run_state` entries and this crate's `rust` checkpoints).
+fn saved_run_states(value: &Value) -> Vec<&Value> {
+    let mut saved = vec![value];
+    let mut index = 0;
+    while index < saved.len() {
+        let state = saved[index];
+        index += 1;
+        if let Some(functions) = state
+            .pointer("/last_processed_response/functions")
+            .and_then(Value::as_array)
+        {
+            saved.extend(
+                functions
+                    .iter()
+                    .filter_map(|entry| entry.get("agent_run_state"))
+                    .filter(|child| child.is_object()),
+            );
+        }
+        if let Some(Value::Object(nested)) = state.pointer("/rust/nested_agent_tool_states") {
+            saved.extend(nested.values().filter(|child| child.is_object()));
+        }
+    }
+    saved
+}
+
+/// Fields a saved run, or any run saved inside it, may carry only on the schema that introduced
+/// them, so an older or hand-edited snapshot cannot drop their meaning unnoticed. Port of
+/// `_validate_saved_run_state_versions`: a protected run's marker is exactly `true` on 1.25 or
+/// later, and an approval default is a boolean on 1.26 or later.
+fn validate_saved_run_state_versions(value: &Value) -> Result<()> {
+    for saved in saved_run_states(value) {
+        let version = saved
+            .get("$schemaVersion")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if let Some(marker) = saved.get("requires_handoff_input_guardrails")
+            && (*marker != Value::Bool(true) || !schema_version_at_least(version, 1, 25))
+        {
+            return Err(AgentsError::user(
+                "Run state handoff input guardrail marker is invalid",
+            ));
+        }
+        let defaults = approval_defaults(saved);
+        if !defaults.is_empty() && !schema_version_at_least(version, 1, 26) {
+            return Err(AgentsError::user(
+                "Run state approval default requires schema 1.26 or later.",
+            ));
+        }
+        if defaults.iter().any(|default| !default.is_boolean()) {
+            return Err(AgentsError::user(
+                "Run state approval default must be a boolean.",
+            ));
+        }
+        // The local MCP approval schema and its agent list come together, and only that schema
+        // binds a call to a tool definition (a four-element binding).
+        let has_policy = saved.get("mcp_approval_agents").is_some();
+        let digest_bound = saved
+            .get("last_processed_response")
+            .and_then(|p| p.get("mcp_tool_bindings"))
+            .and_then(Value::as_object)
+            .is_some_and(|bindings| {
+                bindings
+                    .values()
+                    .any(|b| b.as_array().is_some_and(|parts| parts.len() == 4))
+            });
+        let nested_policy = saved_run_states(saved)
+            .into_iter()
+            .skip(1)
+            .any(|child| child.get("mcp_approval_agents").is_some());
+        if (version == MCP_APPROVAL_SCHEMA_VERSION) != has_policy
+            || (!has_policy && (digest_bound || nested_policy))
+        {
+            return Err(AgentsError::user(
+                "Invalid local MCP approval schema version.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Every raw `default_decision` a saved run's approval records carry. Port of
+/// `_approval_defaults`: the legacy boolean `approved`/`rejected` form is not one.
+fn approval_defaults(saved: &Value) -> Vec<&Value> {
+    let Some(context) = saved.get("context").filter(|c| c.is_object()) else {
+        return Vec::new();
+    };
+    let mut defaults = Vec::new();
+    if let Some(Value::Object(records)) = context.get("approvals") {
+        defaults.extend(records.values().filter_map(|r| r.get("default_decision")));
+    }
+    for key in ["hosted_mcp_approvals", "function_tool_approvals"] {
+        if let Some(Value::Array(entries)) = context.get(key) {
+            defaults.extend(
+                entries
+                    .iter()
+                    .filter_map(|entry| entry.get("decision")?.get("default_decision")),
+            );
+        }
+    }
+    defaults
 }
 
 /// The keys a pending Session write may carry beyond the four base keys, gated by the schema
@@ -894,13 +1017,18 @@ fn agent_name_of(value: Option<&Value>) -> String {
     }
 }
 
-/// Usage in Python's shape: the top-level token details are one-element lists.
+/// Usage in Python's shape: the top-level token details are one-element lists, and input
+/// details carry the `openai` package's (3.48+) cache-write breakdown, null.
 fn usage_to_wire(usage: &Usage) -> Value {
     let mut v = serde_json::to_value(usage).unwrap_or_else(|_| json!({}));
     if let Value::Object(m) = &mut v {
-        let input = m
-            .remove("input_tokens_details")
-            .unwrap_or_else(|| json!({}));
+        if let Some(Value::Array(entries)) = m.get_mut("request_usage_entries") {
+            for (entry, request) in entries.iter_mut().zip(&usage.request_usage_entries) {
+                entry["input_tokens_details"] = request.input_tokens_details.to_python_json();
+            }
+        }
+        let input = usage.input_tokens_details.to_python_json();
+        m.remove("input_tokens_details");
         let output = m
             .remove("output_tokens_details")
             .unwrap_or_else(|| json!({}));
@@ -938,29 +1066,16 @@ fn usage_from_wire(value: &Value) -> Usage {
 }
 
 fn approval_decision_to_wire(record: &ApprovalRecord) -> Value {
-    let approved = if record.approved_always {
-        Value::Bool(true)
-    } else {
-        Value::Array(
-            record
-                .approved_call_ids
-                .iter()
-                .map(|id| Value::String(id.clone()))
-                .collect(),
-        )
+    let ids = |ids: &std::collections::BTreeSet<String>| {
+        Value::Array(ids.iter().map(|id| Value::String(id.clone())).collect())
     };
-    let rejected = if record.rejected_always {
-        Value::Bool(true)
-    } else {
-        Value::Array(
-            record
-                .rejected_call_ids
-                .iter()
-                .map(|id| Value::String(id.clone()))
-                .collect(),
-        )
-    };
-    let mut decision = json!({ "approved": approved, "rejected": rejected });
+    let mut decision = json!({
+        "approved": ids(&record.approved_call_ids),
+        "rejected": ids(&record.rejected_call_ids),
+    });
+    if let Some(default) = record.default_decision {
+        decision["default_decision"] = Value::Bool(default);
+    }
     if !record.rejection_messages.is_empty() {
         decision["rejection_messages"] = serde_json::to_value(&record.rejection_messages)
             .unwrap_or_else(|_| Value::Object(Map::new()));
@@ -971,30 +1086,31 @@ fn approval_decision_to_wire(record: &ApprovalRecord) -> Value {
     decision
 }
 
+/// Read one saved decision. Port of `_normalize_approval_record` with `_restore_approval_ids`:
+/// an older boolean `approved`/`rejected` becomes the default (approval wins when both are set)
+/// and keeps no call ids.
 fn approval_decision_from_wire(decision: &Value) -> ApprovalRecord {
-    let mut record = ApprovalRecord::default();
-    match decision.get("approved") {
-        Some(Value::Bool(b)) => record.approved_always = *b,
-        Some(Value::Array(ids)) => {
-            record.approved_call_ids = ids
+    let ids = |key: &str| -> std::collections::BTreeSet<String> {
+        match decision.get(key) {
+            Some(Value::Array(ids)) => ids
                 .iter()
                 .filter_map(Value::as_str)
                 .map(str::to_string)
-                .collect();
+                .collect(),
+            _ => Default::default(),
         }
-        _ => {}
-    }
-    match decision.get("rejected") {
-        Some(Value::Bool(b)) => record.rejected_always = *b,
-        Some(Value::Array(ids)) => {
-            record.rejected_call_ids = ids
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect();
-        }
-        _ => {}
-    }
+    };
+    let legacy = match (decision.get("approved"), decision.get("rejected")) {
+        (Some(Value::Bool(true)), _) => Some(true),
+        (_, Some(Value::Bool(true))) => Some(false),
+        _ => None,
+    };
+    let mut record = ApprovalRecord {
+        approved_call_ids: ids("approved"),
+        rejected_call_ids: ids("rejected"),
+        default_decision: legacy.or_else(|| decision.get("default_decision")?.as_bool()),
+        ..ApprovalRecord::default()
+    };
     if let Some(Value::Object(messages)) = decision.get("rejection_messages") {
         for (call_id, message) in messages {
             if let Some(m) = message.as_str() {
@@ -1109,25 +1225,48 @@ fn relinks(
     let Some(owned_interruptions) = ownership.get("interruptions").and_then(Value::as_array) else {
         return false;
     };
-    let indexes: Vec<usize> = owned_interruptions
+    if owned_interruptions.len() != interruptions.len() {
+        return false;
+    }
+    // A null entry is an approval owned by a paused nested agent-tool run (schema 1.22+); it
+    // is proven only while exactly one serialized nested run holds it.
+    let nested_states = value
+        .pointer("/rust/nested_agent_tool_states")
+        .and_then(Value::as_object);
+    let mut indexes: Vec<usize> = Vec::new();
+    let mut expected_interruptions: Vec<&Value> = Vec::new();
+    for (entry, interruption) in owned_interruptions.iter().zip(interruptions) {
+        if entry.is_null() {
+            let raw = interruption.get("raw_item");
+            let field = |k: &str| raw.and_then(|r| r.get(k)).and_then(Value::as_str);
+            let owned = schema_version_at_least(version, 1, 22)
+                && match (nested_states, field("call_id"), field("name")) {
+                    (Some(states), Some(call_id), Some(name)) => {
+                        nested_approval_owner_count_wire(states.values(), call_id, name) == 1
+                    }
+                    _ => false,
+                };
+            if !owned {
+                return false;
+            }
+            continue;
+        }
+        let Some(i) = index(Some(entry)) else {
+            return false;
+        };
+        if i < processed_end || i >= end || indexes.contains(&i) {
+            return false;
+        }
+        indexes.push(i);
+        expected_interruptions.push(interruption);
+    }
+    if generated[start..processed_end] != *processed {
+        return false;
+    }
+    if indexes
         .iter()
-        .filter_map(|v| index(Some(v)))
-        .collect();
-    if indexes.len() != owned_interruptions.len()
-        || indexes.len() != interruptions.len()
-        || indexes.iter().any(|i| *i < processed_end || *i >= end)
-    {
-        return false;
-    }
-    let distinct: std::collections::BTreeSet<_> = indexes.iter().collect();
-    if distinct.len() != indexes.len() {
-        return false;
-    }
-    let source_indexes = (start..processed_end).chain(indexes.iter().copied());
-    let expected = processed.iter().chain(interruptions);
-    if source_indexes
-        .zip(expected)
-        .any(|(i, expected)| &generated[i] != expected)
+        .zip(expected_interruptions)
+        .any(|(i, expected)| &generated[*i] != expected)
     {
         return false;
     }
@@ -1938,10 +2077,18 @@ fn processed_response_to_wire(
                 .collect(),
         ),
     );
-    out.insert(
-        "mcp_tool_bindings".into(),
-        json!(processed.mcp_tool_bindings),
-    );
+    let bindings: Map<String, Value> = processed
+        .mcp_tool_bindings
+        .iter()
+        .map(|(call_id, (server, tool, index))| {
+            let mut parts = vec![json!(server), json!(tool), json!(index)];
+            if let Some(digest) = processed.mcp_approval_digests.get(call_id) {
+                parts.push(json!(digest));
+            }
+            (call_id.clone(), Value::Array(parts))
+        })
+        .collect();
+    out.insert("mcp_tool_bindings".into(), Value::Object(bindings));
     if let Some(start) = processed.tool_output_guardrail_result_start {
         out.insert("tool_output_guardrail_result_start".into(), json!(start));
     }
@@ -2020,6 +2167,19 @@ fn processed_response_from_wire(value: &Value) -> Result<ProcessedResponseSnapsh
                     .collect()
             })
             .unwrap_or_default(),
+        // A policy-bound call carries the digest of its tool definition as a fourth element.
+        mcp_approval_digests: value
+            .get("mcp_tool_bindings")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| {
+                        let parts = v.as_array().filter(|p| p.len() == 4)?;
+                        Some((k.clone(), parts[3].as_str()?.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         // `validate_envelope` already refused anything but a count in range.
         tool_output_guardrail_result_start: value
             .get("tool_output_guardrail_result_start")
@@ -2043,11 +2203,34 @@ fn ownership_to_wire(state: &RunState, processed: &ProcessedResponseSnapshot) ->
         return None;
     }
     use crate::items::RunItemKind as K;
-    let interruptions: Vec<Value> = (processed_end..end)
+    let approvals: Vec<usize> = (processed_end..end)
         .filter(|i| matches!(state.generated_items[*i].kind, K::ToolApproval { .. }))
-        .map(Value::from)
         .collect();
-    if interruptions.len() != processed.interruptions.len() {
+    // Each interruption is either one of this turn's approval items or, from schema 1.22, an
+    // approval owned by a paused nested agent-tool run, which never enters this run's history.
+    let mut interruptions = Vec::with_capacity(processed.interruptions.len());
+    let mut used = std::collections::BTreeSet::new();
+    for item in &processed.interruptions {
+        let own = approvals.iter().copied().find(|i| {
+            !used.contains(i)
+                && state.generated_items[*i].agent == item.agent
+                && matches!(
+                    &state.generated_items[*i].kind,
+                    K::ToolApproval { raw_item, .. } if raw_item.call_id == item.raw_item.call_id
+                )
+        });
+        match own {
+            Some(i) => {
+                used.insert(i);
+                interruptions.push(Value::from(i));
+            }
+            None if nested_approval_owner_count(&state.nested_agent_tool_states, item) == 1 => {
+                interruptions.push(Value::Null);
+            }
+            None => return None,
+        }
+    }
+    if used.len() != approvals.len() {
         return None;
     }
     // Everything the turn generated after `new_items` is either one of the approvals or a
@@ -2065,6 +2248,33 @@ fn ownership_to_wire(state: &RunState, processed: &ProcessedResponseSnapshot) ->
         return None;
     }
     Some(json!({"start": start, "end": end, "interruptions": interruptions}))
+}
+
+/// How many paused nested agent-tool runs hold `item` among their own pending approvals.
+/// Exactly one proves the approval belongs to a nested run; more is ambiguous.
+fn nested_approval_owner_count(nested: &BTreeMap<String, Value>, item: &ToolApprovalItem) -> usize {
+    nested_approval_owner_count_wire(nested.values(), item.call_id(), item.name())
+}
+
+fn nested_approval_owner_count_wire<'a>(
+    nested: impl Iterator<Item = &'a Value>,
+    call_id: &str,
+    name: &str,
+) -> usize {
+    nested
+        .filter(|state| {
+            state
+                .pointer("/current_step/data/interruptions")
+                .and_then(Value::as_array)
+                .is_some_and(|pending| {
+                    pending.iter().any(|p| {
+                        let raw = p.get("raw_item");
+                        raw.and_then(|r| r.get("call_id")).and_then(Value::as_str) == Some(call_id)
+                            && raw.and_then(|r| r.get("name")).and_then(Value::as_str) == Some(name)
+                    })
+                })
+        })
+        .count()
 }
 
 fn model_response_to_wire(response: &ModelResponse) -> Value {
@@ -2090,9 +2300,11 @@ fn model_response_from_wire(value: &Value) -> Result<ModelResponse> {
                 AgentsError::user(format!("Run state has an unreadable model response: {e}"))
             })?,
         usage: value.get("usage").map(usage_from_wire).unwrap_or_default(),
+        // Older streamed runs saved the SDK's placeholder as if it were a provider id.
         response_id: value
             .get("response_id")
             .and_then(Value::as_str)
+            .filter(|id| *id != crate::models::FAKE_RESPONSES_ID)
             .map(str::to_string),
         request_id: value
             .get("request_id")
@@ -2459,6 +2671,31 @@ pub(super) fn to_wire(state: &RunState, include_tracing_api_key: bool) -> Result
     {
         map.insert("terminal_unrecoverable".into(), Value::Bool(true));
     }
+    if state.requires_handoff_input_guardrails
+        && let Value::Object(map) = &mut envelope
+    {
+        map.insert(
+            "requires_handoff_input_guardrails".into(),
+            Value::Bool(true),
+        );
+    }
+    // A nested run saved with the local MCP approval schema needs it on every run around it.
+    let nested_policy = saved_run_states(&envelope)
+        .into_iter()
+        .skip(1)
+        .any(|child| child.get("mcp_approval_agents").is_some());
+    if (nested_policy || !state.mcp_approval_agents.is_empty())
+        && let Value::Object(map) = &mut envelope
+    {
+        map.insert(
+            "$schemaVersion".into(),
+            Value::String(MCP_APPROVAL_SCHEMA_VERSION.into()),
+        );
+        map.insert(
+            "mcp_approval_agents".into(),
+            json!(state.mcp_approval_agents),
+        );
+    }
     // Additive key: Rust-only knowledge that the parked approval may end the run. Python ignores
     // unknown envelope keys, and a resume re-derives the decision from the agent when it is absent.
     if state.tool_result_may_end_run
@@ -2762,6 +2999,24 @@ pub(super) fn from_wire(value: &Value, version: &str) -> Result<RunState> {
         // stays out of `trace_state` and the round trip is stable.
         // Python writes the key only when it is `true`, and only accepts it as `true`.
         terminal_unrecoverable: value.get("terminal_unrecoverable") == Some(&Value::Bool(true)),
+        requires_handoff_input_guardrails: value.get("requires_handoff_input_guardrails")
+            == Some(&Value::Bool(true)),
+        mcp_approval_agents: match value.get("mcp_approval_agents") {
+            None => Vec::new(),
+            Some(Value::Array(keys)) => keys
+                .iter()
+                .map(|key| key.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| {
+                    AgentsError::user("Restore the original local MCP approval policy.")
+                })?,
+            Some(_) => {
+                return Err(AgentsError::user(
+                    "Restore the original local MCP approval policy.",
+                ));
+            }
+        },
+        mcp_live_grants: Default::default(),
         pending_session_write: value
             .get("pending_session_write")
             .filter(|v| v.is_object())
@@ -2834,6 +3089,21 @@ pub(super) fn from_wire(value: &Value, version: &str) -> Result<RunState> {
         tool_input: context.get("tool_input").cloned().filter(|v| !v.is_null()),
         current_response_boundary_unproven: !current_response_boundary_proven(value, version),
     };
+    // Older streamed runs could save the SDK's placeholder response id as the chain to continue
+    // from; continue from the latest real provider id instead, or start a new chain.
+    let placeholder = crate::models::FAKE_RESPONSES_ID;
+    if state.previous_response_id.as_deref() == Some(placeholder) {
+        state.previous_response_id = state
+            .model_responses
+            .iter()
+            .rev()
+            .find_map(|response| response.response_id.clone());
+    }
+    if let Some(Value::Object(pending)) = state.pending_session_write.as_mut()
+        && pending.get("response_id").and_then(Value::as_str) == Some(placeholder)
+    {
+        pending.insert("response_id".into(), Value::Null);
+    }
     super::nested_history::check_generated_session_indexes(value);
     state.nested_history_owned_items =
         super::nested_history::ownership_from_wire(value, &state, &keep_generated)?;

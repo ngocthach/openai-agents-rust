@@ -296,11 +296,11 @@ async fn encrypted_prefix_cleanup_with_the_encryption_outermost() {
 }
 
 // ---------------------------------------------------------------------------
-// test_replacement_uses_timestamp_order_not_id_order
+// test_replacement_includes_backdated_append_in_visible_suffix
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn replacement_follows_timestamp_order_not_id_order() {
+async fn replacement_includes_backdated_append_in_visible_suffix() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("history.db");
     let backend = limited_backend(&path, "bounded").await;
@@ -324,7 +324,9 @@ async fn replacement_follows_timestamp_order_not_id_order() {
 
     let stored = backend.get_items(Some(100)).await.unwrap();
     assert_eq!(stored.len(), 2, "{:?}", content_texts(&stored));
-    assert_eq!(stored[0], hidden);
+    // Rows keep append order, so the backdated append is the newest item and the oldest
+    // visible row survives the replacement.
+    assert_eq!(stored[0], user("visible 0"));
     assert_eq!(stored[1].as_value()["type"], json!("compaction"));
 }
 

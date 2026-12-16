@@ -387,7 +387,7 @@ fn hosted_mcp_decisions_round_trip_with_typed_identities() {
         hosted_entries,
         json!([
             {"identity": {"type": "server_tool", "server_label": "server-a", "tool_name": "lookup_account"},
-             "decision": {"approved": true, "rejected": []}},
+             "decision": {"approved": ["request-a-1"], "rejected": [], "default_decision": true}},
             {"identity": {"type": "query", "tool_name": "lookup_account", "request_id": "request-a-1"},
              "decision": {"approved": ["request-a-1"], "rejected": []}},
         ])
@@ -547,20 +547,27 @@ fn explicit_same_name_namespace_does_not_alias_to_bare_tool() {
 }
 
 #[test]
-fn sticky_decisions_replace_the_opposite_decision_wholesale() {
-    // `_apply_approval_decision`: a sticky rejection drops earlier per-call approvals (and
-    // the reverse), and a sticky approval clears the rejection message.
+fn a_new_default_keeps_earlier_exact_decisions() {
+    // `_apply_approval_decision`: a persistent decision sets the default for undecided calls
+    // and decides its own call exactly; it never changes another call's exact decision.
     let ctx = RunContext::new(());
     ctx.approve_tool(&fn_item("call-a", "t", None), false);
     ctx.reject_tool(&fn_item("call-b", "t", None), true, Some("never".into()));
-    assert_eq!(ctx.is_tool_approved(AGENT, "t", "call-a"), Some(false));
+    assert_eq!(ctx.is_tool_approved(AGENT, "t", "call-a"), Some(true));
+    assert_eq!(ctx.rejection_message(AGENT, "t", "call-a"), None);
+    assert_eq!(ctx.is_tool_approved(AGENT, "t", "undecided"), Some(false));
     assert_eq!(
-        ctx.rejection_message(AGENT, "t", "call-a").as_deref(),
+        ctx.rejection_message(AGENT, "t", "undecided").as_deref(),
         Some("never")
     );
     ctx.approve_tool(&fn_item("call-c", "t", None), true);
-    assert_eq!(ctx.is_tool_approved(AGENT, "t", "call-b"), Some(true));
-    assert_eq!(ctx.rejection_message(AGENT, "t", "call-b"), None);
+    assert_eq!(ctx.is_tool_approved(AGENT, "t", "call-b"), Some(false));
+    assert_eq!(
+        ctx.rejection_message(AGENT, "t", "call-b").as_deref(),
+        Some("never")
+    );
+    assert_eq!(ctx.is_tool_approved(AGENT, "t", "undecided"), Some(true));
+    assert_eq!(ctx.rejection_message(AGENT, "t", "undecided"), None);
 }
 
 // ----------------------------------------------- `run_internal.approvals` through the runner

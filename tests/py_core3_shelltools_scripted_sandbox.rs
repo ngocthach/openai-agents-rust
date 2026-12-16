@@ -26,6 +26,7 @@ async fn scripted_sandbox_supports_apply_patch_create() {
             path: "notes.txt".into(),
             diff: Some("+hello\n".into()),
             move_to: None,
+            call_id: None,
         })
         .await
         .unwrap();

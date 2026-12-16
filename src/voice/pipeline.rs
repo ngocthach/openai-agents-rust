@@ -1,6 +1,7 @@
 //! The voice pipeline: transcribe, run a workflow, speak. Mirrors `agents.voice.pipeline`.
 
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -13,6 +14,7 @@ use crate::voice::input::{AudioInput, StreamedAudioInput};
 use crate::voice::model::{STTModel, TTSModel};
 use crate::voice::pipeline_config::VoicePipelineConfig;
 use crate::voice::result::{AudioResultWriter, StreamedAudioResult};
+use crate::voice::synthesis_gate::SynthesisGate;
 use crate::voice::workflow::VoiceWorkflowBase;
 
 /// The audio a [`VoicePipeline`] can run on.
@@ -48,6 +50,8 @@ pub struct VoicePipeline {
     stt_model_name: Option<String>,
     tts_model_name: Option<String>,
     config: Arc<VoicePipelineConfig>,
+    max_concurrent_tts_calls: Option<NonZeroUsize>,
+    max_buffered_audio_bytes: Option<NonZeroUsize>,
 }
 
 impl fmt::Debug for VoicePipeline {
@@ -78,7 +82,40 @@ impl VoicePipeline {
             stt_model_name: None,
             tts_model_name: None,
             config: Arc::new(VoicePipelineConfig::default()),
+            max_concurrent_tts_calls: None,
+            max_buffered_audio_bytes: None,
         }
+    }
+
+    /// Run at most this many text-to-speech calls at once per result. Mirrors
+    /// `VoicePipeline(max_concurrent_tts_calls=...)`.
+    ///
+    /// By default each segment starts synthesis as soon as its text is ready. Setting a byte
+    /// threshold alone limits calls to one at a time.
+    pub fn with_max_concurrent_tts_calls(mut self, limit: NonZeroUsize) -> Self {
+        self.max_concurrent_tts_calls = Some(limit);
+        self
+    }
+
+    /// Pause new text-to-speech calls while this many bytes of audio, after conversion and any
+    /// transform, wait unread. Mirrors `VoicePipeline(max_buffered_audio_bytes=...)`.
+    ///
+    /// Calls already running can finish, so the buffer can exceed the threshold. With a
+    /// threshold set, read [`StreamedAudioResult::stream`] as the run proceeds: nothing else
+    /// drains the buffer, so a workflow left waiting for it would stall.
+    pub fn with_max_buffered_audio_bytes(mut self, limit: NonZeroUsize) -> Self {
+        self.max_buffered_audio_bytes = Some(limit);
+        self
+    }
+
+    fn synthesis_gate(&self) -> Option<SynthesisGate> {
+        if self.max_concurrent_tts_calls.is_none() && self.max_buffered_audio_bytes.is_none() {
+            return None;
+        }
+        Some(SynthesisGate::new(
+            self.max_concurrent_tts_calls.map_or(1, NonZeroUsize::get),
+            self.max_buffered_audio_bytes.map(NonZeroUsize::get),
+        ))
     }
 
     /// Use this speech-to-text model.
@@ -145,6 +182,7 @@ impl VoicePipeline {
             self.tts(),
             Arc::new(self.config.tts_settings.clone()),
             self.config.clone(),
+            self.synthesis_gate(),
         );
         let stt = self.stt();
         let config = self.config.clone();
@@ -266,7 +304,7 @@ async fn run_multi_turn(
         while let Some(text) = intro.next().await {
             match text {
                 Ok(text) => {
-                    writer.add_text(&text);
+                    writer.add_text(&text).await?;
                     emitted_intro = true;
                 }
                 Err(error) => {
@@ -320,7 +358,7 @@ async fn run_workflow_turn(
 ) -> Result<()> {
     let mut text = workflow.run(transcription);
     while let Some(chunk) = text.next().await {
-        writer.add_text(&chunk?);
+        writer.add_text(&chunk?).await?;
     }
     Ok(())
 }

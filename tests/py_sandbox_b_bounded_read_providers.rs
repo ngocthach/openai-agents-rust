@@ -662,6 +662,35 @@ async fn e2b_bounded_read_closes_the_stream_after_the_prefix() {
     assert!(wait_for(&mock.flags.hung_up).await, "the stream was closed");
 }
 
+/// Python: `test_declared_skill_availability_bounds_provider_read_and_caches`. A skill
+/// availability check on E2B and Vercel reads a bounded prefix: against a file that never ends it
+/// still returns, and it closes the stream instead of draining it.
+#[tokio::test]
+async fn availability_check_reads_a_bounded_prefix() {
+    for provider in [Provider::E2b, Provider::Vercel] {
+        let mock = start(
+            provider,
+            Reply::Endless {
+                status: 200,
+                prefix: Vec::new(),
+            },
+        )
+        .await;
+        let session = make_session(provider, &mock).await;
+
+        let prefix = tokio::time::timeout(
+            Duration::from_secs(10),
+            session.read_for_availability("out.jsonl", None),
+        )
+        .await
+        .expect("the availability check returned")
+        .unwrap();
+
+        assert_eq!(prefix, b"x");
+        assert!(wait_for(&mock.flags.hung_up).await, "the stream was closed");
+    }
+}
+
 /// Python: `test_e2b_bounded_stream_failure_preserves_retryability`. The SDK's rate limit and
 /// authentication failures map to their HTTP statuses, which carry the same retryability. The
 /// Python timeout row needs a download budget the Rust E2B backend does not have (see the report).

@@ -26,7 +26,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-const FORMATTED: &str = "An error occurred while running the tool. Please try again.";
+const FORMATTED: &str = "An error occurred while running the tool.";
 
 fn setup() -> Arc<FakeModel> {
     openai_agents_sdk::tracing::set_tracing_disabled(true);

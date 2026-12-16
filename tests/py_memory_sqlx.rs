@@ -218,19 +218,27 @@ async fn pop_returns_none_after_dropping_only_corrupt_rows() {
 
 #[tokio::test]
 async fn limit_counts_valid_rows_past_corrupt_newest_ones() {
-    let dir = tempfile::tempdir().unwrap();
-    let session = open(&dir, "limit_corrupt").await;
-    session
-        .add_items(vec![user("valid 0"), assistant("valid 1"), user("valid 2")])
-        .await
-        .unwrap();
-    insert_raw(&session, "limit_corrupt", "not valid json {{{").await;
+    // Data that does not parse and a stored JSON `null` are both corrupt.
+    for message_data in ["not valid json {{{", "null"] {
+        let dir = tempfile::tempdir().unwrap();
+        let session = open(&dir, "limit_corrupt").await;
+        session
+            .add_items(vec![user("valid 0"), assistant("valid 1"), user("valid 2")])
+            .await
+            .unwrap();
+        insert_raw(&session, "limit_corrupt", message_data).await;
 
-    assert_eq!(
-        texts(&session.get_items(Some(2)).await.unwrap()),
-        vec!["valid 1", "valid 2"]
-    );
-    assert_eq!(session.get_items(Some(10)).await.unwrap().len(), 3);
+        assert_eq!(
+            texts(&session.get_items(Some(2)).await.unwrap()),
+            vec!["valid 1", "valid 2"],
+            "{message_data}"
+        );
+        assert_eq!(
+            texts(&session.get_items(None).await.unwrap()),
+            vec!["valid 0", "valid 1", "valid 2"],
+            "{message_data}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -173,8 +173,11 @@ pub(crate) fn bound_approval_status<C>(
 pub(crate) enum ToolOutcome {
     /// The tool produced output (or a model-visible error message).
     Output { output: ToolOutput, item: Value },
-    /// The call needs approval (possibly several, from a nested agent run).
+    /// The call itself needs approval.
     Interruptions(Vec<ToolApprovalItem>),
+    /// A nested agent run inside the call is parked on approvals. They belong to that run, so
+    /// they surface as the parent's interruptions but never enter the parent's history.
+    NestedInterruptions(Vec<ToolApprovalItem>),
 }
 
 /// A tool call that failed, possibly after its output was already committed.
@@ -412,6 +415,17 @@ pub(crate) async fn execute_function_tool<C: Send + Sync + 'static>(
         .then(|| env.ctx.registered_capability(&call.call_id))
         .flatten()
         .unwrap_or_else(|| crate::run_context::owned_capability(env.agent, &tool));
+    // A call of a local MCP tool bound to an agent's approval policy is approved only live and
+    // per call, so its call id must be new to the run unless the call is the one resumed. The
+    // live approval is found by call id, so a tool without a policy must not borrow it either.
+    let reuses_protected_call = if tool.mcp_approval_digest.is_some() {
+        !env.ctx.protect_mcp_call(&call.call_id)
+    } else {
+        env.ctx.is_protected_mcp_call(&call.call_id)
+    };
+    if reuses_protected_call && !env.pending_approvals.contains(&call.call_id) {
+        return Err(AgentsError::user("Local MCP approvals require a fresh tool call ID.").into());
+    }
     // A restored decision that no ledger entry binds authorizes nothing; see
     // [`bound_approval_status`].
     let status_now = || {
@@ -575,7 +589,15 @@ pub(crate) async fn execute_function_tool<C: Send + Sync + 'static>(
         None,
         false,
     );
+    let id_listeners = crate::tracing::provider::function_tool_call_id_processors();
     span.start();
+    if let Some(processors) = id_listeners
+        && !span.is_disabled()
+        && !call.call_id.is_empty()
+    {
+        crate::tracing::provider::offer_function_tool_call_id(&processors, &span, &call.call_id);
+    }
+    let _cancelled = CancelledFunctionSpan(span.clone());
     // Resuming a nested agent run re-enters only that run: the outer call's input guardrails
     // and start hooks already ran when it first started.
     let continues_nested_run =
@@ -654,7 +676,7 @@ pub(crate) async fn execute_function_tool<C: Send + Sync + 'static>(
         if let Some(nested) = env.ctx.take_nested_interruptions(&call.call_id) {
             // A nested run parked on an approval resumes later; the call has not finished.
             env.ctx.mark_invocation_completed(&call.call_id);
-            return Ok(ToolOutcome::Interruptions(nested));
+            return Ok(ToolOutcome::NestedInterruptions(nested));
         }
 
         let mut output = match result {
@@ -667,7 +689,7 @@ pub(crate) async fn execute_function_tool<C: Send + Sync + 'static>(
                         | AgentsError::OutputGuardrailTripwireTriggered { .. }
                         | AgentsError::ToolInputGuardrailTripwireTriggered { .. }
                         | AgentsError::ToolOutputGuardrailTripwireTriggered { .. }
-                );
+                ) || e.is_handoff_guardrail_config();
                 // A hosted program needs the declared structured output, so the default
                 // message must not stand in for it. Port of
                 // `resolve_function_tool_failure_error_function`.
@@ -718,14 +740,19 @@ pub(crate) async fn execute_function_tool<C: Send + Sync + 'static>(
                                 })),
                             );
                         }
-                        // Port of `_on_handled_error`'s log: the detail only reaches the log
-                        // when the tool data policy allows it.
+                        // Port of `_on_handled_error`'s log: the tool's name, arguments and
+                        // error only reach the log when the tool data policy allows it.
+                        let label = if tool.mcp_server_name().is_some() {
+                            "MCP tool"
+                        } else {
+                            "Tool"
+                        };
                         if crate::debug::dont_log_tool_data() {
-                            log::debug!(target: crate::logger::LOG_TARGET, "Tool {} failed", tool.name);
+                            log::debug!(target: crate::logger::LOG_TARGET, "{label} failed");
                         } else {
                             log::error!(
                                 target: crate::logger::LOG_TARGET,
-                                "Tool {} failed: {} {e}",
+                                "{label} {} failed: {} {e}",
                                 tool.name,
                                 call.arguments
                             );
@@ -965,6 +992,26 @@ pub(crate) async fn execute_function_tools<C: Send + Sync + 'static>(
             ))));
         }
     }
+    // A nested agent-tool run resuming a protected checkpoint needs the handoff guardrail option
+    // in the configuration it will run with. Checked with the enabled tool, before any call of
+    // the batch starts, so an approved sibling does not run first.
+    for (call, tool) in &runs {
+        if !tool.is_agent_tool {
+            continue;
+        }
+        let protected = env
+            .ctx
+            .peek_nested_state(&call.call_id)
+            .is_some_and(|state| {
+                state.get("requires_handoff_input_guardrails") == Some(&Value::Bool(true))
+            });
+        let enabled = tool
+            .agent_tool_handoff_guardrails
+            .unwrap_or(env.config.run_handoff_input_guardrails);
+        if protected && !enabled {
+            return Err(fail(AgentsError::handoff_guardrail_config()));
+        }
+    }
     // The in-flight set is refilled by hand so that, once a call fails, draining the siblings
     // never starts a queued call.
     let mut queue = runs.into_iter().enumerate();
@@ -1123,4 +1170,23 @@ pub(crate) async fn execute_function_tools<C: Send + Sync + 'static>(
         failure_committed,
         sibling_stopped,
     })
+}
+
+/// Ends the span of a tool call that was dropped before it finished — the run was cancelled, or
+/// a failing sibling wound the batch down — marking it cancelled unless it already records an
+/// error. A span the call finished itself is left alone. Without it the span of a dropped call is
+/// never finished and so never exported. Port of Python's `_mark_function_span_cancelled`.
+pub(super) struct CancelledFunctionSpan(pub(super) crate::tracing::Span);
+
+impl Drop for CancelledFunctionSpan {
+    fn drop(&mut self) {
+        let span = &self.0;
+        if span.is_disabled() || span.ended_at().is_some() {
+            return;
+        }
+        if span.error().is_none() {
+            span.set_error("Function span cancelled", None);
+        }
+        span.finish();
+    }
 }

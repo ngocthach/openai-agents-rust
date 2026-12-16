@@ -385,7 +385,7 @@ impl RedisSession {
     /// Decode a window of raw list entries, skipping corrupted ones.
     fn decode(raw: &[String]) -> Vec<InputItem> {
         raw.iter()
-            .filter_map(|r| serde_json::from_str(r).ok().map(InputItem))
+            .filter_map(|r| super::decode_stored_item(r))
             .collect()
     }
 }

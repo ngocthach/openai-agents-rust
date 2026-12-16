@@ -951,6 +951,7 @@ impl Inner {
                 "operation": "inspect",
                 "path": original,
                 "workspace_root": workspace_root,
+                "max_cpu_seconds": self.max_cpu_seconds,
             }))
             .await
             .map_err(|failure| removal_failure(original, failure))?;

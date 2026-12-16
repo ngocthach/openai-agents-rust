@@ -169,7 +169,27 @@ fn extract_nested_history_transcript(item: &Value) -> Option<Vec<Value>> {
     if item.get("role").and_then(Value::as_str) != Some("assistant") {
         return None;
     }
-    let content = item.get("content")?.as_str()?;
+    let content = match item.get("content")? {
+        Value::String(text) => text.as_str(),
+        // A run state checkpoints the summary text as one bare `output_text` part with a
+        // completed status; read it back as the summary it was.
+        Value::Array(parts)
+            if parts.len() == 1
+                && item.get("status").and_then(Value::as_str) == Some("completed")
+                && item.as_object().is_some_and(|o| {
+                    o.len() == 3
+                        && ["role", "status", "content"]
+                            .iter()
+                            .all(|k| o.contains_key(*k))
+                })
+                && parts[0].as_object().is_some_and(|p| {
+                    p.len() == 2 && p.get("type").and_then(Value::as_str) == Some("output_text")
+                }) =>
+        {
+            parts[0].get("text")?.as_str()?
+        }
+        _ => return None,
+    };
     let (preamble, wrapped) = content.split_once('\n')?;
     if preamble != PREAMBLE && preamble != LEGACY_PREAMBLE {
         return None;

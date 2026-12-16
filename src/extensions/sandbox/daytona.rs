@@ -1686,6 +1686,9 @@ impl SandboxSession for DaytonaSandboxSession {
 
     async fn hydrate_workspace(&self, archive: &[u8]) -> SandboxResult<()> {
         crate::sandbox::archive::validate_hydrate_archive(archive)?;
+        // Restored files never regain setuid or setgid in the backend.
+        let prepared = crate::sandbox::archive::prepare_tar_bytes_for_hydration(archive)?;
+        let archive: &[u8] = &prepared;
         let root = self.manifest.root().to_string();
         let archive_path = self.resolve_internal_path(&provider_scratch_path(&format!(
             "{}.tar.gz",

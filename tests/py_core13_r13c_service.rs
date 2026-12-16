@@ -997,13 +997,14 @@ async fn target_alias_is_authorized_inside_pause() {
 
 fn listing_hook(entries: &'static str) -> impl Fn(&[String]) -> Option<SandboxResult<ExecResult>> {
     move |argv| {
-        argv.join(" ")
-            .ends_with("ls -la -- /workspace")
-            .then(|| out(entries))
+        let joined = argv.join(" ");
+        (joined.contains("emit_batch") && joined.ends_with(" sh /workspace")).then(|| out(entries))
     }
 }
 
-const BUILD_LISTING: &str = "total 8\ndrwxr-xr-x 2 root root 4096 Jan  1 00:00 build\n";
+/// The listing script's records for `/workspace`: one child directory.
+const BUILD_LISTING: &str =
+    "1\0/workspace/build\0drwxr-xr-x 2 root root 4096 Jan  1 00:00 build\n\0";
 
 #[tokio::test]
 async fn pruned_restore_uses_real_rm_with_unrelated_grant() {
@@ -1064,6 +1065,7 @@ async fn relative_parent_segments_use_the_normalized_request() {
             "operation": "inspect",
             "path": "/workspace/build",
             "workspace_root": "/workspace",
+            "max_cpu_seconds": 10,
         })
     );
     assert_eq!(h.worker().removed(), ["/workspace/build"]);
@@ -1092,7 +1094,7 @@ async fn missing_target_still_checks_the_requested_user() {
         *seen.lock().unwrap(),
         vec![
             json!({"operation": "inspect", "path": "/workspace/private/missing",
-                   "workspace_root": "/workspace"}),
+                   "workspace_root": "/workspace", "max_cpu_seconds": 10}),
             json!({"operation": "remove", "user": "developer",
                    "max_entry_visits": 100_000, "max_cpu_seconds": 10}),
         ]
@@ -1136,7 +1138,8 @@ async fn relative_removal_preserves_workspace_alias_traversal() {
         assert_eq!(result.is_ok(), accessible);
         assert_eq!(
             inspected.lock().unwrap().clone().unwrap(),
-            json!({"operation": "inspect", "path": format!("{alias}/build"), "workspace_root": alias})
+            json!({"operation": "inspect", "path": format!("{alias}/build"),
+                   "workspace_root": alias, "max_cpu_seconds": 10})
         );
         let expected: Vec<&str> = if accessible {
             vec!["/workspace/build"]

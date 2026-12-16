@@ -22,6 +22,7 @@ use crate::voice::events::{VoiceLifecycleEvent, VoiceStreamEvent};
 use crate::voice::input::{AudioData, AudioFormat};
 use crate::voice::model::{TTSModel, TTSModelSettings};
 use crate::voice::pipeline_config::VoicePipelineConfig;
+use crate::voice::synthesis_gate::{SlotGuard, SynthesisGate};
 
 /// The trace-safe rendering of an error message. Port of `util._error_tracing.get_trace_error`.
 ///
@@ -61,6 +62,7 @@ impl StreamedAudioResult {
         tts_model: Arc<dyn TTSModel>,
         tts_settings: Arc<TTSModelSettings>,
         config: Arc<VoicePipelineConfig>,
+        gate: Option<SynthesisGate>,
     ) -> (Self, Arc<AudioResultWriter>) {
         let (events_tx, events) = mpsc::unbounded_channel();
         let (segments_tx, segments) = mpsc::unbounded_channel();
@@ -73,6 +75,7 @@ impl StreamedAudioResult {
             state: Mutex::new(TurnState::default()),
             tasks: Mutex::new(Vec::new()),
             failed: AtomicBool::new(false),
+            gate,
         });
         let dispatcher = tokio::spawn(dispatch_audio(segments, events_tx));
         let result = StreamedAudioResult {
@@ -99,6 +102,9 @@ impl StreamedAudioResult {
                 return None;
             }
             let event = this.events.recv().await?;
+            if let (VoiceStreamEvent::Audio(audio), Some(gate)) = (&event, &this.writer.gate) {
+                gate.consumed(audio);
+            }
             if let VoiceStreamEvent::Error(error) = &event {
                 crate::logger::log_model_and_tool_action_error(
                     "Error processing voice output",
@@ -212,6 +218,8 @@ pub(crate) struct AudioResultWriter {
     state: Mutex<TurnState>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     failed: AtomicBool,
+    /// Limits on synthesis running ahead of the consumer, when the pipeline set any.
+    gate: Option<SynthesisGate>,
 }
 
 impl fmt::Debug for AudioResultWriter {
@@ -224,7 +232,10 @@ impl fmt::Debug for AudioResultWriter {
 
 impl AudioResultWriter {
     /// Add workflow text, speaking every complete sentence it yields.
-    pub(crate) fn add_text(self: &Arc<Self>, text: &str) {
+    ///
+    /// With synthesis limits, this waits for room before starting a segment, and fails once a
+    /// segment failed (that failure is already the session's terminal error).
+    pub(crate) async fn add_text(self: &Arc<Self>, text: &str) -> Result<()> {
         self.start_turn();
         let combined = {
             let mut state = self.state.lock().expect("poisoned");
@@ -236,8 +247,9 @@ impl AudioResultWriter {
             combined
         };
         if !combined.is_empty() {
-            self.spawn_segment(combined, false);
+            self.spawn_segment(combined, false).await?;
         }
+        Ok(())
     }
 
     /// Whether a segment of this session failed to synthesize.
@@ -257,7 +269,7 @@ impl AudioResultWriter {
             (std::mem::take(&mut state.text_buffer), state.started_turn)
         };
         if !remaining.is_empty() {
-            self.spawn_segment(remaining, true);
+            self.spawn_segment(remaining, true).await?;
         } else if started {
             self.emit_ordered(VoiceStreamEvent::Lifecycle(VoiceLifecycleEvent::TurnEnded));
         }
@@ -338,17 +350,30 @@ impl AudioResultWriter {
     }
 
     /// Synthesize `text` in the background, keeping its audio ordered after earlier segments.
-    fn spawn_segment(self: &Arc<Self>, text: String, finish_turn: bool) {
+    ///
+    /// With synthesis limits, a slot is reserved before the task starts and released when it
+    /// ends, however it ends.
+    async fn spawn_segment(self: &Arc<Self>, text: String, finish_turn: bool) -> Result<()> {
+        if let Some(gate) = &self.gate
+            && !gate.acquire(&self.failed).await
+        {
+            return Err(AgentsError::other("Voice audio synthesis failed"));
+        }
         let (tx, rx) = mpsc::unbounded_channel();
         if !self.send_segment(rx) {
-            return;
+            if let Some(gate) = &self.gate {
+                gate.finished();
+            }
+            return Ok(());
         }
         let parent = self.state.lock().expect("poisoned").group_span.clone();
         let writer = self.clone();
         let task = tokio::spawn(async move {
+            let _slot = writer.gate.as_ref().map(SlotGuard);
             writer.stream_audio(text, tx, finish_turn, parent).await;
         });
         self.tasks.lock().expect("poisoned").push(task);
+        Ok(())
     }
 
     async fn stream_audio(
@@ -388,6 +413,7 @@ impl AudioResultWriter {
                 }
             }
             Err(error) => {
+                // A producer waiting for room sees this once the segment's slot is released.
                 self.failed.store(true, Ordering::SeqCst);
                 span.set_error(
                     get_trace_error(include_text, &error),
@@ -465,6 +491,9 @@ impl AudioResultWriter {
         let mut audio = transform_audio_buffer(pcm, self.tts_settings.dtype);
         if let Some(transform) = &self.tts_settings.transform_data {
             audio = transform(audio);
+        }
+        if let Some(gate) = &self.gate {
+            gate.buffered(&audio);
         }
         let _ = events.send(VoiceStreamEvent::Audio(audio));
     }

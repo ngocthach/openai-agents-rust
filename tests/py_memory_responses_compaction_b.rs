@@ -37,6 +37,8 @@ enum ClearScript {
     FailWithoutMutation,
     /// Clears the store, then fails.
     FailAfterMutation,
+    /// Removes the item at this index (negative counts from the end), then fails.
+    FailAfterRemoving(isize),
 }
 
 #[derive(Debug)]
@@ -135,6 +137,16 @@ impl Session for ScriptedSession {
             ClearScript::FailWithoutMutation => Err(AgentsError::other("clear failed")),
             ClearScript::FailAfterMutation => {
                 self.items.lock().unwrap().clear();
+                Err(AgentsError::other("clear failed"))
+            }
+            ClearScript::FailAfterRemoving(index) => {
+                let mut items = self.items.lock().unwrap();
+                let index = if index < 0 {
+                    items.len() - index.unsigned_abs()
+                } else {
+                    index as usize
+                };
+                items.remove(index);
                 Err(AgentsError::other("clear failed"))
             }
         }
@@ -287,6 +299,37 @@ async fn history_is_restored_when_clear_fails_after_mutating() {
     assert_eq!(store.items(), history);
     assert_eq!(store.clear_calls(), 1);
     assert_eq!(store.add_calls(), 1);
+}
+
+/// Python: `test_run_compaction_restores_history_when_clear_fails_after_mutation`, the partial
+/// cases. A clear that removed one item before failing is repaired in order: the intact prefix
+/// stays, only the divergent tail is popped, and the rest is re-added after it.
+#[tokio::test]
+async fn history_is_restored_in_order_after_a_partial_clear() {
+    for removed in [-1isize, 1, 0] {
+        let history = vec![
+            msg("user", "first"),
+            msg("assistant", "second"),
+            msg("user", "third"),
+        ];
+        let store = Arc::new(ScriptedSession::new(
+            history.clone(),
+            AddScript::Ok,
+            ClearScript::FailAfterRemoving(removed),
+        ));
+        let (session, _) = compacting(store.clone()).await;
+
+        let err = session
+            .run_compaction(force())
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("clear failed"), "{removed}: {err}");
+        assert_eq!(store.items(), history, "removed={removed}");
+        assert_eq!(store.clear_calls(), 1, "removed={removed}");
+        assert_eq!(store.add_calls(), 1, "removed={removed}");
+    }
 }
 
 #[tokio::test]

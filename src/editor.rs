@@ -48,6 +48,10 @@ pub struct ApplyPatchOperation {
     /// New path when an update also renames the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub move_to: Option<String>,
+    /// The id of the `apply_patch_call` this operation came from, when known. For correlation
+    /// only (logging, approvals UI); the editor does not need it to apply the change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
 }
 
 /// The status reported by an editor operation.
@@ -211,6 +215,7 @@ mod tests {
             path: "src/a.txt".into(),
             diff: Some("+hello\n+world\n".into()),
             move_to: None,
+            call_id: None,
         };
         editor.create_file(&create).await.unwrap();
         let update = ApplyPatchOperation {
@@ -218,6 +223,7 @@ mod tests {
             path: "src/a.txt".into(),
             diff: Some("@@\n hello\n-world\n+rust\n".into()),
             move_to: Some("b.txt".into()),
+            call_id: None,
         };
         editor.update_file(&update).await.unwrap();
         let text = std::fs::read_to_string(dir.path().join("b.txt")).unwrap();
@@ -228,6 +234,7 @@ mod tests {
             path: "../x".into(),
             diff: None,
             move_to: None,
+            call_id: None,
         };
         assert!(editor.delete_file(&escape).await.is_err());
     }

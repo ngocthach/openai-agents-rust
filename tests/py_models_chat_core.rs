@@ -1247,6 +1247,7 @@ fn get_retry_advice_uses_openai_headers() {
             stream: false,
             previous_response_id: None,
             conversation_id: None,
+            has_hosted_mcp: false,
         })
         .unwrap();
     assert_eq!(advice.suggested, Some(true));
@@ -1274,6 +1275,7 @@ async fn get_retry_advice_keeps_stateful_transport_failures_ambiguous() {
             stream: false,
             previous_response_id: Some("resp_prev"),
             conversation_id: None,
+            has_hosted_mcp: false,
         })
         .unwrap();
     assert_eq!(advice.suggested, Some(true));
@@ -1291,6 +1293,7 @@ fn get_retry_advice_marks_stateful_http_failures_replay_safe() {
             stream: false,
             previous_response_id: Some("resp_prev"),
             conversation_id: None,
+            has_hosted_mcp: false,
         })
         .unwrap();
     assert_eq!(advice.suggested, Some(true));
@@ -1448,5 +1451,214 @@ async fn gpt6_tool_request_defaults() {
             assert_eq!(body.get("tools").is_some(), case.tools != "none");
             assert_eq!(serde_json::to_value(&case.settings).unwrap(), before);
         }
+    }
+}
+
+/// Python: `test_get_response_uses_max_completion_tokens_for_official_api`: the official API
+/// gets `max_completion_tokens`; other providers, explicit token fields, a custom body and
+/// predicted outputs keep `max_tokens`.
+#[test]
+fn official_api_caps_tokens_with_max_completion_tokens() {
+    fn extra(pairs: &[(&str, Value)]) -> Option<serde_json::Map<String, Value>> {
+        Some(
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        )
+    }
+    let official = "https://api.openai.com/v1";
+    let cases: Vec<(&str, &str, ModelSettings, Value)> = vec![
+        (
+            "official",
+            official,
+            ModelSettings {
+                max_tokens: Some(256),
+                ..Default::default()
+            },
+            json!({"max_completion_tokens": 256}),
+        ),
+        (
+            "zero-cap",
+            official,
+            ModelSettings {
+                max_tokens: Some(0),
+                ..Default::default()
+            },
+            json!({"max_completion_tokens": 0}),
+        ),
+        (
+            "compatible-provider",
+            "https://provider.example/v1",
+            ModelSettings {
+                max_tokens: Some(256),
+                ..Default::default()
+            },
+            json!({"max_tokens": 256}),
+        ),
+        (
+            "explicit-legacy-only",
+            official,
+            ModelSettings {
+                extra_args: extra(&[("max_tokens", json!(100))]),
+                ..Default::default()
+            },
+            json!({"max_tokens": 100}),
+        ),
+        (
+            "explicit-pair-keeps-both-values",
+            official,
+            ModelSettings {
+                max_tokens: Some(256),
+                extra_args: extra(&[("max_completion_tokens", json!(512))]),
+                ..Default::default()
+            },
+            json!({"max_tokens": 256, "max_completion_tokens": 512}),
+        ),
+        (
+            "raw-body-keeps-cap",
+            official,
+            ModelSettings {
+                max_tokens: Some(256),
+                extra_body: extra(&[("custom", json!(true))]),
+                ..Default::default()
+            },
+            json!({"max_tokens": 256}),
+        ),
+        (
+            "predicted-outputs",
+            official,
+            ModelSettings {
+                max_tokens: Some(256),
+                extra_args: extra(&[("prediction", json!({"type": "content", "content": "ok"}))]),
+                ..Default::default()
+            },
+            json!({"max_tokens": 256}),
+        ),
+    ];
+    for (id, base, settings, expected) in cases {
+        let body = model_at("o4-mini", base)
+            .build_request_body(
+                &ModelRequest {
+                    model_settings: settings,
+                    ..request()
+                },
+                false,
+            )
+            .unwrap();
+        let tokens: serde_json::Map<String, Value> = ["max_tokens", "max_completion_tokens"]
+            .into_iter()
+            .filter_map(|k| body.get(k).map(|v| (k.to_string(), v.clone())))
+            .collect();
+        assert_eq!(Value::Object(tokens), expected, "{id}");
+    }
+}
+
+/// A completion whose only choice carries `finish_reason` and, when given, `message`.
+fn filtered_completion(finish_reason: &str, message: Option<Value>) -> Value {
+    let mut choice = json!({"index": 0, "finish_reason": finish_reason});
+    if let Some(message) = message {
+        choice["message"] = message;
+    }
+    json!({"id": "resp-id", "created": 0, "model": "fake", "object": "chat.completion",
+           "choices": [choice],
+           "usage": {"prompt_tokens": 14, "completion_tokens": 0, "total_tokens": 14}})
+}
+
+/// Python: `test_content_filter_without_message_or_delta` (non-streaming). With the opt-in, a
+/// content-filter finish reason and no message becomes a refusal; only known block codes are
+/// echoed. Without it a missing message keeps its empty output.
+#[tokio::test]
+async fn a_content_filter_finish_without_a_message_becomes_a_refusal() {
+    let cases = [
+        (false, "content_filter: OTHER", None),
+        (false, "content_filter", None),
+        (
+            true,
+            "content_filter",
+            Some("Response withheld by the provider's content filter."),
+        ),
+        (
+            true,
+            "content_filter: OTHER",
+            Some("Response withheld by the provider's content filter (OTHER)."),
+        ),
+        (
+            true,
+            "content_filter: private\ntext",
+            Some("Response withheld by the provider's content filter."),
+        ),
+        (true, "content_filtered", None),
+    ];
+    for (enabled, reason, expected) in cases {
+        let (base, _) = serve_queue(vec![json_resp(filtered_completion(reason, None))]).await;
+        let resp = model_at("gpt-4", &base)
+            .with_recognize_extended_content_filter(enabled)
+            .get_response(request())
+            .await
+            .unwrap();
+        let output: Vec<Value> = resp.output.iter().map(|o| o.to_value()).collect();
+        match expected {
+            None => assert!(output.is_empty(), "{reason:?}: {output:?}"),
+            Some(text) => {
+                assert_eq!(output.len(), 1, "{reason:?}");
+                assert_eq!(output[0]["content"][0]["type"], "refusal");
+                assert_eq!(output[0]["content"][0]["refusal"], text, "{reason:?}");
+            }
+        }
+        assert_eq!(resp.usage.input_tokens, 14);
+    }
+}
+
+/// Python: `test_extended_content_filter_raises_for_empty_message`. An empty message with a
+/// recognized block code ends the run with a refusal naming that code.
+#[tokio::test]
+async fn a_recognized_content_filter_on_an_empty_message_is_a_refusal() {
+    let (base, _) = serve_queue(vec![json_resp(filtered_completion(
+        "content_filter:SAFETY",
+        Some(json!({"role": "assistant", "content": ""})),
+    ))])
+    .await;
+    let model = model_at("fake", &base).with_recognize_extended_content_filter(true);
+    let agent = Agent::<()>::new("test").with_model_instance(Arc::new(model));
+    let error = Runner::run_with_options(&agent, "hi", RunOptions::new(()))
+        .await
+        .unwrap_err();
+    match error {
+        AgentsError::ModelRefusalError { refusal, .. } => assert_eq!(
+            refusal,
+            "Response withheld by the provider's content filter (SAFETY)."
+        ),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// Python: `test_extended_content_filter_preserves_output` (non-streaming).
+#[tokio::test]
+async fn a_recognized_content_filter_keeps_the_message_output() {
+    for (message, field, kept) in [
+        (
+            json!({"role": "assistant", "content": "partial"}),
+            "text",
+            "partial",
+        ),
+        (
+            json!({"role": "assistant", "refusal": "original refusal"}),
+            "refusal",
+            "original refusal",
+        ),
+    ] {
+        let (base, _) = serve_queue(vec![json_resp(filtered_completion(
+            "content_filter: OTHER",
+            Some(message),
+        ))])
+        .await;
+        let resp = model_at("gpt-4", &base)
+            .with_recognize_extended_content_filter(true)
+            .get_response(request())
+            .await
+            .unwrap();
+        let output: Vec<Value> = resp.output.iter().map(|o| o.to_value()).collect();
+        assert_eq!(output[0]["content"][0][field], kept);
     }
 }

@@ -181,6 +181,14 @@ impl Model for NonStreamingModel {
         self.inner.default_model_settings()
     }
 
+    fn request_settings(
+        &self,
+        settings: ModelSettings,
+        context: &crate::models::RequestSettingsContext<'_>,
+    ) -> ModelSettings {
+        self.inner.request_settings(settings, context)
+    }
+
     fn get_retry_advice(
         &self,
         request: &crate::retry::ModelRetryAdviceRequest<'_>,
@@ -207,7 +215,7 @@ fn replay_as_stream_events(response: &ModelResponse) -> Vec<Value> {
             "input_tokens": usage.input_tokens,
             "output_tokens": usage.output_tokens,
             "total_tokens": usage.total_tokens,
-            "input_tokens_details": {"cached_tokens": usage.input_tokens_details.cached_tokens},
+            "input_tokens_details": usage.input_tokens_details.to_python_json(),
             "output_tokens_details": {
                 "reasoning_tokens": usage.output_tokens_details.reasoning_tokens
             },
@@ -1053,6 +1061,19 @@ macro_rules! delegate_model {
             fn default_model_settings(&self) -> Option<ModelSettings> {
                 Some(default_settings_for(&self.model))
             }
+            fn request_settings(
+                &self,
+                settings: ModelSettings,
+                context: &crate::models::RequestSettingsContext<'_>,
+            ) -> ModelSettings {
+                let reasoning = self.raw_args_own_reasoning(&settings);
+                crate::models::default_models::omit_model_defaults(
+                    settings,
+                    context.implicit_fields,
+                    reasoning,
+                    false,
+                )
+            }
             fn get_retry_advice(
                 &self,
                 request: &crate::retry::ModelRetryAdviceRequest<'_>,
@@ -1064,6 +1085,27 @@ macro_rules! delegate_model {
             }
         }
     };
+}
+
+/// Whether `key` is set in the raw `extra_args` (or, with `body`, in `extra_body`).
+fn raw_arg_set(settings: &ModelSettings, key: &str, body: bool) -> bool {
+    settings
+        .extra_args
+        .as_ref()
+        .is_some_and(|a| a.contains_key(key))
+        || (body
+            && settings
+                .extra_body
+                .as_ref()
+                .is_some_and(|b| b.contains_key(key)))
+}
+
+impl LitellmModel {
+    /// A raw `reasoning_effort` replaces the model's default effort. Port of
+    /// `LitellmModel._get_request_settings`.
+    fn raw_args_own_reasoning(&self, settings: &ModelSettings) -> bool {
+        raw_arg_set(settings, "reasoning_effort", true)
+    }
 }
 
 /// A model addressed as `provider/model` and called through its OpenAI-compatible Chat
@@ -1271,6 +1313,12 @@ impl AnyLLMModel {
     /// The wire API in use.
     pub fn api(&self) -> AdapterApi {
         self.api
+    }
+
+    /// Over Chat Completions, a raw `reasoning_effort` replaces the model's default effort.
+    /// Port of `AnyLLMModel._get_request_settings`.
+    fn raw_args_own_reasoning(&self, settings: &ModelSettings) -> bool {
+        self.api == AdapterApi::ChatCompletions && raw_arg_set(settings, "reasoning_effort", false)
     }
 
     /// The models this provider endpoint exposes (`GET /models`).

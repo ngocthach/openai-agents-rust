@@ -1,0 +1,384 @@
+{
+  "$schemaVersion": "1.27",
+  "current_turn": 1,
+  "current_agent": {
+    "name": "agent"
+  },
+  "original_input": [
+    {
+      "role": "user",
+      "content": "call echo"
+    }
+  ],
+  "pending_input": [],
+  "model_responses": [
+    {
+      "usage": {
+        "requests": 1,
+        "input_tokens": 10,
+        "request_usage_entries": [],
+        "output_tokens": 5,
+        "total_tokens": 15,
+        "input_tokens_details": [
+          {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "cache_write_tokens_details": null
+          }
+        ],
+        "output_tokens_details": [
+          {
+            "reasoning_tokens": 0
+          }
+        ]
+      },
+      "output": [
+        {
+          "id": "call_1",
+          "call_id": "call_1",
+          "name": "echo",
+          "arguments": "{\"text\":\"hi\"}",
+          "type": "function_call"
+        }
+      ],
+      "response_id": "resp_fake_1",
+      "request_id": null
+    }
+  ],
+  "context": {
+    "usage": {
+      "requests": 1,
+      "input_tokens": 10,
+      "request_usage_entries": [
+        {
+          "input_tokens": 10,
+          "output_tokens": 5,
+          "total_tokens": 15,
+          "input_tokens_details": {
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "cache_write_tokens_details": null
+          },
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          }
+        }
+      ],
+      "output_tokens": 5,
+      "total_tokens": 15,
+      "input_tokens_details": [
+        {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0,
+          "cache_write_tokens_details": null
+        }
+      ],
+      "output_tokens_details": [
+        {
+          "reasoning_tokens": 0
+        }
+      ]
+    },
+    "approvals": {},
+    "function_tool_approvals": [],
+    "tool_invocations": {
+      "call_1": {
+        "type": "function_call",
+        "approval_scope": "22341ff4c6ded6b393de855987b730bbb17577c822da950dfad1ecb00d57d725",
+        "fingerprint": "2603b41a2769f94d939684d542c639445cd1282140052a2cb31ab0cfd3ff3177",
+        "executed": false,
+        "completed": false
+      }
+    },
+    "context": null,
+    "context_meta": {
+      "original_type": "none",
+      "serialized_via": "none",
+      "requires_deserializer": false,
+      "omitted": false
+    }
+  },
+  "tool_use_tracker": {
+    "agent": [
+      "echo"
+    ]
+  },
+  "max_turns": 10,
+  "no_active_agent_run": true,
+  "input_guardrail_results": [],
+  "output_guardrail_results": [],
+  "tool_input_guardrail_results": [],
+  "tool_output_guardrail_results": [],
+  "conversation_id": null,
+  "previous_response_id": null,
+  "auto_previous_response_id": false,
+  "generated_prompt_cache_key": null,
+  "reasoning_item_id_policy": null,
+  "nested_history_owned_session_item_refs": [],
+  "generated_session_item_indexes": [
+    0,
+    1
+  ],
+  "generated_items": [
+    {
+      "agent": {
+        "name": "agent"
+      },
+      "type": "tool_call_item",
+      "raw_item": {
+        "id": "call_1",
+        "call_id": "call_1",
+        "name": "echo",
+        "arguments": "{\"text\":\"hi\"}",
+        "type": "function_call"
+      },
+      "description": "Echo",
+      "tool_origin": {
+        "type": "mcp",
+        "mcp_server_name": "approvals"
+      }
+    },
+    {
+      "type": "tool_approval_item",
+      "raw_item": {
+        "id": "call_1",
+        "call_id": "call_1",
+        "name": "echo",
+        "arguments": "{\"text\":\"hi\"}",
+        "type": "function_call"
+      },
+      "agent": {
+        "name": "agent"
+      },
+      "tool_name": "echo",
+      "tool_origin": {
+        "type": "mcp",
+        "mcp_server_name": "approvals"
+      }
+    }
+  ],
+  "session_items": [
+    {
+      "agent": {
+        "name": "agent"
+      },
+      "type": "tool_call_item",
+      "raw_item": {
+        "id": "call_1",
+        "call_id": "call_1",
+        "name": "echo",
+        "arguments": "{\"text\":\"hi\"}",
+        "type": "function_call"
+      },
+      "description": "Echo",
+      "tool_origin": {
+        "type": "mcp",
+        "mcp_server_name": "approvals"
+      }
+    },
+    {
+      "type": "tool_approval_item",
+      "raw_item": {
+        "id": "call_1",
+        "call_id": "call_1",
+        "name": "echo",
+        "arguments": "{\"text\":\"hi\"}",
+        "type": "function_call"
+      },
+      "agent": {
+        "name": "agent"
+      },
+      "tool_name": "echo",
+      "tool_origin": {
+        "type": "mcp",
+        "mcp_server_name": "approvals"
+      }
+    }
+  ],
+  "current_step": {
+    "type": "next_step_interruption",
+    "data": {
+      "interruptions": [
+        {
+          "type": "tool_approval_item",
+          "raw_item": {
+            "id": "call_1",
+            "call_id": "call_1",
+            "name": "echo",
+            "arguments": "{\"text\":\"hi\"}",
+            "type": "function_call"
+          },
+          "agent": {
+            "name": "agent"
+          },
+          "tool_name": "echo",
+          "tool_origin": {
+            "type": "mcp",
+            "mcp_server_name": "approvals"
+          }
+        }
+      ]
+    }
+  },
+  "last_model_response": {
+    "usage": {
+      "requests": 1,
+      "input_tokens": 10,
+      "request_usage_entries": [],
+      "output_tokens": 5,
+      "total_tokens": 15,
+      "input_tokens_details": [
+        {
+          "cached_tokens": 0,
+          "cache_write_tokens": 0,
+          "cache_write_tokens_details": null
+        }
+      ],
+      "output_tokens_details": [
+        {
+          "reasoning_tokens": 0
+        }
+      ]
+    },
+    "output": [
+      {
+        "id": "call_1",
+        "call_id": "call_1",
+        "name": "echo",
+        "arguments": "{\"text\":\"hi\"}",
+        "type": "function_call"
+      }
+    ],
+    "response_id": "resp_fake_1",
+    "request_id": null
+  },
+  "last_processed_response": {
+    "new_items": [
+      {
+        "agent": {
+          "name": "agent"
+        },
+        "type": "tool_call_item",
+        "raw_item": {
+          "id": "call_1",
+          "call_id": "call_1",
+          "name": "echo",
+          "arguments": "{\"text\":\"hi\"}",
+          "type": "function_call"
+        },
+        "description": "Echo",
+        "tool_origin": {
+          "type": "mcp",
+          "mcp_server_name": "approvals"
+        }
+      }
+    ],
+    "tools_used": [
+      "echo"
+    ],
+    "functions": [
+      {
+        "tool_call": {
+          "id": "call_1",
+          "call_id": "call_1",
+          "name": "echo",
+          "arguments": "{\"text\":\"hi\"}",
+          "type": "function_call"
+        },
+        "tool": {
+          "name": "echo",
+          "lookupKey": {
+            "kind": "bare",
+            "name": "echo"
+          },
+          "description": "Echo",
+          "paramsJsonSchema": {
+            "type": "object",
+            "properties": {
+              "text": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    ],
+    "computer_actions": [],
+    "custom_tool_actions": [],
+    "local_shell_actions": [],
+    "shell_actions": [],
+    "apply_patch_actions": [],
+    "handoffs": [],
+    "mcp_approval_requests": [],
+    "interruptions": [
+      {
+        "type": "tool_approval_item",
+        "raw_item": {
+          "id": "call_1",
+          "call_id": "call_1",
+          "name": "echo",
+          "arguments": "{\"text\":\"hi\"}",
+          "type": "function_call"
+        },
+        "agent": {
+          "name": "agent"
+        },
+        "tool_name": "echo",
+        "tool_origin": {
+          "type": "mcp",
+          "mcp_server_name": "approvals"
+        }
+      }
+    ],
+    "mcp_tool_bindings": {
+      "call_1": [
+        "approvals",
+        "echo",
+        0,
+        "ea12af8988aa1100faa67aae6909f611e19ab3301128f4d2b6e75b7342732db3"
+      ]
+    }
+  },
+  "current_turn_persisted_item_count": 0,
+  "trace": {
+    "object": "trace",
+    "id": "trace_06ae17a535824693b5ebfb237e05a6ab",
+    "workflow_name": "Agent workflow"
+  },
+  "rust": {
+    "server_sent_items": 0,
+    "server_input_sent": false,
+    "session_saved_items": 0,
+    "input_saved_to_session": false,
+    "nested_agent_tool_states": {},
+    "pending_tool_processing": true,
+    "turn_start_index": 0,
+    "model_input_start": 0,
+    "final_output": null,
+    "server_conversation": {
+      "server_item_ids": [],
+      "server_tool_call_ids": [],
+      "server_output_fingerprints": [],
+      "sent_item_fingerprints": [],
+      "accepted_input_ids": []
+    },
+    "withheld_output_call_ids": [],
+    "approval_capabilities": {
+      "call_1": {
+        "agent": "agent",
+        "tool_key": "echo",
+        "fingerprint": "9344653cef71f2ef1f6397b3fa37b658c5ec7eba18d2493328545bca70dfae3f"
+      }
+    }
+  },
+  "mcp_approval_agents": [
+    "agent"
+  ],
+  "current_response_generated_item_ownership": {
+    "start": 0,
+    "end": 2,
+    "interruptions": [
+      1
+    ]
+  }
+}

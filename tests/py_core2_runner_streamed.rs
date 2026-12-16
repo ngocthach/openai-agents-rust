@@ -1304,7 +1304,8 @@ async fn approve_and_resume(agent: &Arc<Agent<()>>, streamed_mode: bool) -> RunR
 #[tokio::test]
 async fn resumed_turns_report_tool_guardrail_results_like_python() {
     for streamed_mode in [false, true] {
-        // A resumed turn that runs the model again leaves its results out.
+        // A resumed turn that runs the model again keeps the results its approved call ran
+        // under, streamed or not.
         let model = setup();
         model.add_turn(vec![function_call_with_id(
             "approval_tool",
@@ -1324,7 +1325,7 @@ async fn resumed_turns_report_tool_guardrail_results_like_python() {
                 r.tool_input_guardrail_results.len(),
                 r.tool_output_guardrail_results.len()
             ),
-            (0, 0),
+            (1, 1),
             "run-again streamed={streamed_mode}"
         );
 

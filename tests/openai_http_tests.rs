@@ -398,3 +398,122 @@ async fn chat_completions_stream_tool_call_arguments_incrementally() {
         .await;
     assert_eq!(deltas(&events), ["{\"city\":\"Hue\"}"]);
 }
+
+/// `test_non_streaming_run_rejects_unexpected_sse` and the caller fallback of
+/// `test_non_streaming_sse_retry_and_caller_streamed_fallback`: a non-streaming Chat Completions
+/// call answered with an event stream fails with an explanation and none of the stream's
+/// content, whether or not `extra_args` asked for the stream; a streamed run then succeeds.
+#[tokio::test]
+async fn a_non_streaming_chat_call_rejects_an_event_stream() {
+    openai_agents_sdk::set_tracing_disabled(true);
+    let private = || {
+        Reply::Sse(vec![
+            json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": "private response"}, "finish_reason": "stop"}]}),
+        ])
+    };
+    for stream_override in [false, true] {
+        let (base, captured) = mock_server(vec![private(), private()]).await;
+        let client = OpenAIClient::new("sk-test").with_base_url(base);
+        let mut settings = openai_agents_sdk::ModelSettings::default();
+        if stream_override {
+            settings.extra_args = Some(serde_json::Map::from_iter([(
+                "stream".to_string(),
+                json!(true),
+            )]));
+        }
+        let agent = Agent::<()>::new("A")
+            .with_model_settings(settings)
+            .with_model_instance(Arc::new(OpenAIChatCompletionsModel::new(
+                "provider-model",
+                client,
+            )));
+
+        let error = Runner::run(&agent, "hi").await.expect_err("event stream");
+
+        let message = error.to_string();
+        for part in [
+            "non-streaming Chat Completions",
+            "ChatCompletion",
+            "provider",
+            "Runner::run_streamed()",
+        ] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        assert!(!format!("{error:?}").contains("private response"));
+        let sent = captured.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "not retried");
+        assert_eq!(
+            sent[0].1.get("stream") == Some(&json!(true)),
+            stream_override
+        );
+
+        if !stream_override {
+            let mut result = Runner::run_streamed_with_options(&agent, "hi", RunOptions::new(()));
+            {
+                let mut events = std::pin::pin!(result.stream_events());
+                while let Some(event) = events.next().await {
+                    event.unwrap();
+                }
+            }
+            assert_eq!(
+                result.final_output_text().as_deref(),
+                Some("private response")
+            );
+        }
+    }
+}
+
+/// `test_file_search_history_has_one_tool_reply`: a hosted file search replayed to Chat
+/// Completions gets exactly one tool reply — the explicit one when the history has it,
+/// otherwise a placeholder — and none of the retrieved file contents.
+#[tokio::test]
+async fn a_replayed_file_search_gets_one_tool_reply() {
+    openai_agents_sdk::set_tracing_disabled(true);
+    for explicit_output in [false, true] {
+        let reply = json!({
+            "id": "chatcmpl-1", "object": "chat.completion", "created": 1, "model": "fake",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "Yes."}}]
+        });
+        let (base, captured) = mock_server(vec![Reply::Json(reply)]).await;
+        let client = OpenAIClient::new("sk-test").with_base_url(base);
+        let agent = Agent::<()>::new("assistant")
+            .with_model_instance(Arc::new(OpenAIChatCompletionsModel::new("fake", client)));
+        let mut history = vec![
+            json!({"role": "user", "content": "What is the policy?"}),
+            json!({"type": "file_search_call", "id": "fs_1", "queries": ["policy"],
+                   "status": "completed",
+                   "results": [{"filename": "private.txt", "text": "private excerpt"}]}),
+            json!({"type": "message", "role": "assistant", "id": "msg_1", "status": "completed",
+                   "content": [{"type": "output_text", "text": "One week.", "annotations": []}]}),
+        ];
+        if explicit_output {
+            history.push(
+                json!({"type": "function_call_output", "call_id": "fs_1", "output": "Summary"}),
+            );
+        }
+        history.push(json!({"role": "user", "content": "Does it apply to everyone?"}));
+        let input: Vec<openai_agents_sdk::items::InputItem> = history
+            .into_iter()
+            .map(openai_agents_sdk::items::InputItem)
+            .collect();
+
+        Runner::run(&agent, input).await.unwrap();
+
+        let sent = captured.lock().unwrap().clone();
+        let messages = sent[0].1["messages"].as_array().unwrap().clone();
+        let roles: Vec<&str> = messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "user"], "{messages:?}");
+        assert_eq!(messages[1]["content"], "One week.");
+        assert_eq!(messages[1]["tool_calls"][0]["id"], "fs_1");
+        assert_eq!(
+            messages[2],
+            json!({"role": "tool", "tool_call_id": "fs_1",
+                   "content": if explicit_output { "Summary" } else { "[tool output omitted]" }})
+        );
+        assert!(!sent[0].1.to_string().contains("private"));
+    }
+}

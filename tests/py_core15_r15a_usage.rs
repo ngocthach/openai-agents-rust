@@ -38,7 +38,7 @@ fn the_span_usage_of_a_delta_keeps_cache_write_tokens() {
 
     assert_eq!(
         span["input_tokens_details"],
-        json!({"cached_tokens": 5, "cache_write_tokens": 7})
+        json!({"cached_tokens": 5, "cache_write_tokens": 7, "cache_write_tokens_details": null})
     );
     assert_eq!(span["requests"], json!(1));
     assert_eq!(span["input_tokens"], json!(20));

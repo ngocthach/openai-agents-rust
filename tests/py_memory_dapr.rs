@@ -368,24 +368,32 @@ async fn the_api_token_header_is_sent_when_configured() {
 
 #[tokio::test]
 async fn limit_counts_valid_entries_past_corrupt_newest_ones() {
-    let (base, state) = mock_dapr().await;
-    let session = session(&base, "limit_corrupt");
-    inject(
-        &state,
-        "limit_corrupt:messages",
-        &json!([
-            json!({"role": "user", "content": "valid 0"}).to_string(),
-            json!({"role": "assistant", "content": "valid 1"}).to_string(),
-            json!({"role": "user", "content": "valid 2"}).to_string(),
-            "not valid json {{{",
-        ])
-        .to_string(),
-    );
-    assert_eq!(
-        texts(&session.get_items(Some(2)).await.unwrap()),
-        vec!["valid 1", "valid 2"]
-    );
-    assert_eq!(session.get_items(Some(10)).await.unwrap().len(), 3);
+    // Data that does not parse and a stored JSON `null` are both corrupt.
+    for message_data in ["not valid json {{{", "null"] {
+        let (base, state) = mock_dapr().await;
+        let session = session(&base, "limit_corrupt");
+        inject(
+            &state,
+            "limit_corrupt:messages",
+            &json!([
+                json!({"role": "user", "content": "valid 0"}).to_string(),
+                json!({"role": "assistant", "content": "valid 1"}).to_string(),
+                json!({"role": "user", "content": "valid 2"}).to_string(),
+                message_data,
+            ])
+            .to_string(),
+        );
+        assert_eq!(
+            texts(&session.get_items(Some(2)).await.unwrap()),
+            vec!["valid 1", "valid 2"],
+            "{message_data}"
+        );
+        assert_eq!(
+            texts(&session.get_items(None).await.unwrap()),
+            vec!["valid 0", "valid 1", "valid 2"],
+            "{message_data}"
+        );
+    }
 }
 
 #[tokio::test]

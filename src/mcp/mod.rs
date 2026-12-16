@@ -25,6 +25,7 @@ use std::any::Any;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -324,6 +325,88 @@ pub struct MCPToolMetaContext {
 /// The SDK calls it before `call_tool`; returning `None` sends no `_meta`.
 pub type MCPToolMetaResolver =
     Arc<dyn Fn(&MCPToolMetaContext) -> Option<Map<String, Value>> + Send + Sync>;
+
+/// Decides, per call, whether an agent asks for approval of a local MCP tool: receives the run
+/// context, the server and the tool definition as the server listed it (unprefixed name).
+pub type MCPToolApprovalFn<C> = Arc<
+    dyn Fn(
+            crate::run_context::RunContext<C>,
+            Arc<dyn MCPServer>,
+            MCPTool,
+        ) -> BoxFuture<'static, bool>
+        + Send
+        + Sync,
+>;
+
+/// An agent's own approval policy for the local MCP tools it uses
+/// (`MCPConfig::tool_needs_approval`). Port of `MCPToolApprovalPolicy`.
+///
+/// It is combined with the server's `require_approval`: a call needs approval when either asks
+/// for it. A tool under a policy other than [`MCPToolApprovalPolicy::Never`] is bound to the
+/// definition the policy saw, and each call of it is sent once (never retried or replayed on
+/// another session), and only while the server still lists that exact definition.
+pub enum MCPToolApprovalPolicy<C> {
+    /// The agent never asks (the default); the server's policy alone decides.
+    Never,
+    /// The agent asks for approval of every call.
+    Always,
+    /// The agent decides per call.
+    Callback(MCPToolApprovalFn<C>),
+}
+
+impl<C> MCPToolApprovalPolicy<C> {
+    /// Build a per-call policy.
+    pub fn callback<F, Fut>(f: F) -> Self
+    where
+        F: Fn(crate::run_context::RunContext<C>, Arc<dyn MCPServer>, MCPTool) -> Fut
+            + Send
+            + Sync
+            + 'static,
+        Fut: std::future::Future<Output = bool> + Send + 'static,
+    {
+        MCPToolApprovalPolicy::Callback(Arc::new(move |ctx, server, tool| {
+            Box::pin(f(ctx, server, tool))
+        }))
+    }
+}
+
+impl<C> Clone for MCPToolApprovalPolicy<C> {
+    fn clone(&self) -> Self {
+        match self {
+            MCPToolApprovalPolicy::Never => MCPToolApprovalPolicy::Never,
+            MCPToolApprovalPolicy::Always => MCPToolApprovalPolicy::Always,
+            MCPToolApprovalPolicy::Callback(f) => MCPToolApprovalPolicy::Callback(f.clone()),
+        }
+    }
+}
+
+// A derived `Default` would require `C: Default`.
+#[allow(clippy::derivable_impls)]
+impl<C> Default for MCPToolApprovalPolicy<C> {
+    fn default() -> Self {
+        MCPToolApprovalPolicy::Never
+    }
+}
+
+impl<C> From<bool> for MCPToolApprovalPolicy<C> {
+    fn from(value: bool) -> Self {
+        if value {
+            MCPToolApprovalPolicy::Always
+        } else {
+            MCPToolApprovalPolicy::Never
+        }
+    }
+}
+
+impl<C> fmt::Debug for MCPToolApprovalPolicy<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MCPToolApprovalPolicy::Never => write!(f, "Never"),
+            MCPToolApprovalPolicy::Always => write!(f, "Always"),
+            MCPToolApprovalPolicy::Callback(_) => write!(f, "Callback(..)"),
+        }
+    }
+}
 
 /// A notification delivered by an MCP server, as raw JSON.
 ///
@@ -744,6 +827,17 @@ pub struct MCPServerStreamableHttpParams {
     pub auth: Option<MCPAuthProvider>,
     /// A caller-built HTTP client. Mirrors `httpx_client_factory`.
     pub http_client: Option<reqwest::Client>,
+    /// Renew a session the server reports as expired (default `false`). Mirrors
+    /// `renew_expired_session`.
+    ///
+    /// After a request sent with a server-issued session id receives HTTP 404, that request
+    /// fails without a retry, and the next operation, once no request is in flight, opens a
+    /// new session. Server-side state may be lost. A tool invoked through an agent must still
+    /// match its discovered definition on the renewed session (and on an isolated retry):
+    /// rediscover tools after a change.
+    ///
+    /// Without it, an expired session keeps failing until the server is reconnected.
+    pub renew_expired_session: bool,
 }
 
 impl fmt::Debug for MCPServerStreamableHttpParams {
@@ -760,6 +854,7 @@ impl fmt::Debug for MCPServerStreamableHttpParams {
             )
             .field("auth", &self.auth.is_some())
             .field("http_client", &self.http_client.is_some())
+            .field("renew_expired_session", &self.renew_expired_session)
             .finish()
     }
 }
@@ -775,6 +870,7 @@ impl Default for MCPServerStreamableHttpParams {
             ignore_initialized_notification_failure: false,
             auth: None,
             http_client: None,
+            renew_expired_session: false,
         }
     }
 }
@@ -808,7 +904,122 @@ struct Core {
     tools_cache: Mutex<Option<Vec<MCPTool>>>,
     cache_state: std::sync::Mutex<ToolsCacheState>,
     session_id: Arc<std::sync::Mutex<Option<String>>>,
+    /// Set only for a Streamable HTTP server with `renew_expired_session`.
+    renewal: Option<Renewal>,
+    /// The last tool list of the shared session, whether or not lists are cached (Python's
+    /// `_tools_list`). Cleared when the session changes or the cache is invalidated.
+    listed: std::sync::Mutex<Option<Vec<MCPTool>>>,
 }
+
+/// Bookkeeping of opt-in session renewal. Port of `_HttpSession`.
+#[derive(Default)]
+struct Renewal {
+    /// The shared session's server-issued id was answered with HTTP 404.
+    expired: Arc<AtomicBool>,
+    /// The shared session was opened by a renewal rather than by `connect()`.
+    renewed: AtomicBool,
+    /// Requests in flight on the shared session.
+    active: Arc<AtomicUsize>,
+}
+
+impl Renewal {
+    /// The renewal state a transport needs, if any.
+    fn for_transport(transport: &TransportSpec) -> Option<Renewal> {
+        match transport {
+            TransportSpec::StreamableHttp(p) if p.renew_expired_session => Some(Renewal::default()),
+            _ => None,
+        }
+    }
+
+    fn reset(&self) {
+        self.expired.store(false, Ordering::SeqCst);
+        self.renewed.store(false, Ordering::SeqCst);
+    }
+}
+
+/// A handle on the shared session that counts as an in-flight request while it is held.
+struct SessionPeer {
+    peer: rmcp::service::Peer<RoleClient>,
+    _active: Option<ActiveRequest>,
+}
+
+impl std::ops::Deref for SessionPeer {
+    type Target = rmcp::service::Peer<RoleClient>;
+    fn deref(&self) -> &Self::Target {
+        &self.peer
+    }
+}
+
+struct ActiveRequest(Arc<AtomicUsize>);
+
+impl ActiveRequest {
+    fn new(active: &Arc<AtomicUsize>) -> Self {
+        active.fetch_add(1, Ordering::SeqCst);
+        ActiveRequest(active.clone())
+    }
+}
+
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The tool an invocation calls, as it was discovered, and the server it came from (by
+/// address). Port of `_MCPInvocationTool`.
+#[derive(Clone)]
+pub(crate) struct MCPInvocation {
+    pub(crate) server: usize,
+    pub(crate) tool: MCPTool,
+    /// Set for a tool bound to an agent's `tool_needs_approval` policy: the digest of the
+    /// definition that policy saw. Such a call is sent once, to that definition only.
+    pub(crate) approval_digest: Option<String>,
+}
+
+tokio::task_local! {
+    /// The invocation in progress. Port of `_mcp_invocation_tool`.
+    pub(crate) static MCP_INVOCATION: MCPInvocation;
+}
+
+/// The invocation of `tool_name` on `server`, when one is in progress.
+fn current_invocation(server: usize, tool_name: &str) -> Option<MCPInvocation> {
+    MCP_INVOCATION
+        .try_with(|invocation| {
+            (invocation.server == server && invocation.tool.name == tool_name)
+                .then(|| invocation.clone())
+        })
+        .ok()
+        .flatten()
+}
+
+/// The digest of a tool definition, as Python's `_tool_definition_digest` computes it from the
+/// fields the server set. Only the fields [`MCPTool`] keeps are covered.
+pub(crate) fn tool_definition_digest(tool: &MCPTool) -> String {
+    let mut definition = Map::new();
+    definition.insert("name".into(), Value::String(tool.name.clone()));
+    if let Some(title) = &tool.title {
+        definition.insert("title".into(), Value::String(title.clone()));
+    }
+    if let Some(description) = &tool.description {
+        definition.insert("description".into(), Value::String(description.clone()));
+    }
+    definition.insert("inputSchema".into(), tool.input_schema.clone());
+    if let Some(annotations) = &tool.annotations {
+        definition.insert("annotations".into(), annotations.clone());
+    }
+    if let Some(meta) = &tool.meta {
+        definition.insert("_meta".into(), Value::Object(meta.clone()));
+    }
+    crate::run_internal::tool_invocation::canonical_ascii_digest(&Value::Object(definition))
+}
+
+/// The error of an approved call whose definition the server no longer lists as approved.
+const DEFINITION_UNAVAILABLE: &str =
+    "Local MCP tool definition changed or is unavailable. Rediscover the tools.";
+
+/// Logged when an approved call failed: it was sent once and may have taken effect.
+const DELIVERY_UNCERTAIN: &str = "The approved MCP tool call failed and may already have \
+     completed. It was not retried. Reconcile the action before making a new request.";
 
 /// Bookkeeping that keeps concurrent `tools/list` refreshes and invalidations ordered: only the
 /// newest refresh that started after the latest invalidation may publish its result. Mirrors
@@ -956,6 +1167,13 @@ fn should_retry_in_isolated_session(e: &rmcp::ServiceError) -> bool {
     if let rmcp::ServiceError::McpError(error) = e {
         return error.code.0 == 408;
     }
+    // An HTTP status is worth a second session only when the server failed (5xx); a 404 for an
+    // expired session in particular is never replayed on a new one.
+    if let rmcp::ServiceError::TransportSend(error) = e
+        && let Some(code) = http_status_in(&error.to_string())
+    {
+        return code >= 500;
+    }
     matches!(
         e,
         rmcp::ServiceError::TransportSend(_)
@@ -971,19 +1189,25 @@ enum CallFailure {
     Shared(AgentsError),
     /// The isolated retry was attempted and also failed.
     Isolated(AgentsError),
+    /// The isolated session refused the call before sending it (the tool is missing or
+    /// changed there); retrying cannot help.
+    Refused(AgentsError),
 }
 
 impl CallFailure {
     fn into_error(self) -> AgentsError {
         match self {
-            CallFailure::Shared(e) | CallFailure::Isolated(e) => e,
+            CallFailure::Shared(e) | CallFailure::Isolated(e) | CallFailure::Refused(e) => e,
         }
     }
 }
 
 impl Core {
     /// Open a new connection to the server, without touching the shared one.
-    async fn build_connection(&self) -> Result<Connection> {
+    ///
+    /// An `isolated` connection (an isolated retry) keeps its session id to itself and never
+    /// marks the shared session expired.
+    async fn build_connection(&self, isolated: bool) -> Result<Connection> {
         let client = handler::MCPClientHandler::new(self.config.message_handler.clone());
         let connection = match &self.transport {
             TransportSpec::Stdio(p) => {
@@ -1055,6 +1279,9 @@ impl Core {
                     custom.insert(name, value);
                 }
                 config = config.custom_headers(custom);
+                // Python never replays a request on a new session behind the caller's back;
+                // renewal, when enabled, happens on the next operation instead.
+                config = config.reinit_on_expired_session(false);
                 if let Some(auth) = &p.auth
                     && let Some(value) = auth()
                 {
@@ -1074,12 +1301,20 @@ impl Core {
                             .build()?
                     }
                 };
-                let client_wrapper = http::ObservedHttpClient::new(
+                let session_slot = if isolated {
+                    Arc::new(std::sync::Mutex::new(None))
+                } else {
+                    self.session_id.clone()
+                };
+                let mut client_wrapper = http::ObservedHttpClient::new(
                     http,
-                    self.session_id.clone(),
+                    session_slot,
                     p.terminate_on_close,
                     p.ignore_initialized_notification_failure,
                 );
+                if let (Some(renewal), false) = (&self.renewal, isolated) {
+                    client_wrapper = client_wrapper.with_expiry_flag(renewal.expired.clone());
+                }
                 let transport = StreamableHttpClientTransport::with_client(client_wrapper, config);
                 Connection {
                     service: client
@@ -1124,17 +1359,66 @@ impl Core {
         if guard.is_some() {
             return Ok(());
         }
-        *guard = Some(self.build_connection().await?);
+        *guard = Some(self.build_connection(false).await?);
+        if let Some(renewal) = &self.renewal {
+            renewal.reset();
+        }
+        *self.listed.lock().unwrap() = None;
         Ok(())
     }
 
     async fn cleanup(&self) -> Result<()> {
-        if let Some(c) = self.connection.lock().await.take() {
+        let mut guard = self.connection.lock().await;
+        if let Some(c) = guard.take() {
             c.close().await;
         }
         if let Ok(mut slot) = self.session_id.lock() {
             *slot = None;
         }
+        if let Some(renewal) = &self.renewal {
+            renewal.reset();
+        }
+        *self.listed.lock().unwrap() = None;
+        Ok(())
+    }
+
+    /// Whether the shared session expired and must not be retried.
+    fn session_expired(&self) -> bool {
+        self.renewal
+            .as_ref()
+            .is_some_and(|r| r.expired.load(Ordering::SeqCst))
+    }
+
+    /// Forget every tool list: the session they came from is gone.
+    async fn forget_tools(&self) {
+        {
+            let mut state = self.cache_state.lock().unwrap();
+            state.generation += 1;
+            state.dirty = true;
+        }
+        *self.tools_cache.lock().await = None;
+        *self.listed.lock().unwrap() = None;
+    }
+
+    /// Replace an expired shared session with a new one. Port of the renewal in
+    /// `_session_for_request`: refused while a request is in flight, and a failed attempt
+    /// leaves the session expired so the next operation tries again.
+    async fn renew(&self, renewal: &Renewal, guard: &mut Option<Connection>) -> Result<()> {
+        if renewal.active.load(Ordering::SeqCst) > 0 {
+            return Err(AgentsError::user(
+                "Cannot renew the MCP session while requests are in flight.",
+            ));
+        }
+        if let Some(old) = guard.take() {
+            old.close().await;
+        }
+        if let Ok(mut slot) = self.session_id.lock() {
+            *slot = None;
+        }
+        self.forget_tools().await;
+        *guard = Some(self.build_connection(false).await?);
+        renewal.expired.store(false, Ordering::SeqCst);
+        renewal.renewed.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -1171,28 +1455,25 @@ impl Core {
         }
     }
 
-    async fn session(&self) -> Result<tokio::sync::MutexGuard<'_, Option<Connection>>> {
-        let guard = self.connection.lock().await;
-        if guard.is_none() {
+    /// A handle on the live session that does not hold the connection lock, so requests run
+    /// concurrently on one session as they do in Python (a slow tool call must not queue every
+    /// other request behind it). An expired session is renewed first, when renewal is enabled.
+    async fn peer(&self) -> Result<SessionPeer> {
+        let mut guard = self.connection.lock().await;
+        if let Some(renewal) = &self.renewal
+            && renewal.expired.load(Ordering::SeqCst)
+        {
+            self.renew(renewal, &mut guard).await?;
+        }
+        let Some(connection) = guard.as_ref() else {
             return Err(AgentsError::user(
                 "Server not initialized. Make sure you call `connect()` first.".to_string(),
             ));
-        }
-        Ok(guard)
-    }
-
-    /// A handle on the live session that does not hold the connection lock, so requests run
-    /// concurrently on one session as they do in Python (a slow tool call must not queue every
-    /// other request behind it).
-    async fn peer(&self) -> Result<rmcp::service::Peer<RoleClient>> {
-        Ok(self
-            .session()
-            .await?
-            .as_ref()
-            .expect("session checked")
-            .service
-            .peer()
-            .clone())
+        };
+        Ok(SessionPeer {
+            peer: connection.service.peer().clone(),
+            _active: self.renewal.as_ref().map(|r| ActiveRequest::new(&r.active)),
+        })
     }
 
     /// Whether the retry budget is unlimited (Python's `max_retry_attempts == -1`).
@@ -1228,6 +1509,8 @@ impl Core {
         loop {
             match self.with_timeout(f()).await {
                 Ok(v) => return Ok(v),
+                // A request the server answered with "session expired" is not retried.
+                Err(e) if self.session_expired() => return Err(e),
                 Err(e) if self.unlimited_retries() || *attempt < self.config.max_retry_attempts => {
                     self.log_retry(&e);
                     self.backoff((*attempt).max(0) as u32).await;
@@ -1278,19 +1561,15 @@ impl Core {
 
     async fn list_tools(&self) -> Result<Vec<MCPTool>> {
         // Python checks for a session before it consults the cache, so a disconnected server
-        // never answers from a stale list.
-        drop(self.session().await?);
+        // never answers from a stale list (and an expired one is renewed first).
+        drop(self.peer().await?);
         if self.config.cache_tools_list
             && !self.cache_state.lock().unwrap().dirty
             && let Some(t) = self.tools_cache.lock().await.clone()
         {
             return Ok(t);
         }
-        let (refresh_generation, refresh_sequence) = {
-            let mut state = self.cache_state.lock().unwrap();
-            state.refresh_sequence += 1;
-            (state.generation, state.refresh_sequence)
-        };
+        let refresh = self.start_refresh();
         // A failed page is retried alone, so a transient failure on page N never refetches the
         // pages already read; the retries of every page draw on one budget.
         let mut out = Vec::new();
@@ -1327,20 +1606,98 @@ impl Core {
                 None => break,
             }
         }
-        let tools = out;
-        if self.config.cache_tools_list {
-            // Holding the cache lock across the check keeps two publishers from interleaving.
-            let mut cache = self.tools_cache.lock().await;
-            let mut state = self.cache_state.lock().unwrap();
-            if refresh_generation == state.generation
-                && refresh_sequence > state.last_published_sequence
-            {
-                *cache = Some(tools.clone());
-                state.dirty = false;
-                state.last_published_sequence = refresh_sequence;
+        self.publish_tools(refresh, &out).await;
+        Ok(out)
+    }
+
+    /// Reserve a place for a new tool listing: `(cache generation, refresh sequence)`.
+    fn start_refresh(&self) -> (u64, u64) {
+        let mut state = self.cache_state.lock().unwrap();
+        state.refresh_sequence += 1;
+        (state.generation, state.refresh_sequence)
+    }
+
+    /// Publish a listing started with [`Self::start_refresh`], unless the tools were invalidated
+    /// or a newer listing was published since.
+    async fn publish_tools(&self, (generation, sequence): (u64, u64), tools: &[MCPTool]) {
+        // Holding the cache lock across the check keeps two publishers from interleaving.
+        let mut cache = self.tools_cache.lock().await;
+        let mut state = self.cache_state.lock().unwrap();
+        if generation == state.generation && sequence > state.last_published_sequence {
+            if self.config.cache_tools_list {
+                *cache = Some(tools.to_vec());
+            }
+            state.dirty = false;
+            *self.listed.lock().unwrap() = Some(tools.to_vec());
+            state.last_published_sequence = sequence;
+        }
+    }
+
+    /// Every tool listed on `peer`, page by page, without retries or caching: the listing an
+    /// isolated retry checks its tool against.
+    async fn list_tools_on(&self, peer: &rmcp::service::Peer<RoleClient>) -> Result<Vec<MCPTool>> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0usize;
+        loop {
+            let params = cursor
+                .clone()
+                .map(|c| rmcp::model::PaginatedRequestParams::default().with_cursor(Some(c)));
+            let page = self
+                .with_timeout(async {
+                    peer.list_tools(params)
+                        .await
+                        .map_err(|e| request_failure(&self.operation_prefix("list tools"), e))
+                })
+                .await?;
+            pages += 1;
+            out.extend(
+                page.tools
+                    .iter()
+                    .filter_map(|t| serde_json::to_value(t).ok())
+                    .filter_map(|v| MCPTool::from_value(&v)),
+            );
+            let next = page.next_cursor.map(|c| c.to_string());
+            match self.check_pagination(next, cursor, pages, "tools")? {
+                Some(next) => cursor = Some(next),
+                None => return Ok(out),
             }
         }
-        Ok(tools)
+    }
+
+    /// Check a call against the tool list of a renewed (or isolated) session. Port of
+    /// `_check_renewed_tool`: the tool must be listed exactly once, unchanged from the
+    /// definition the agent discovered, and the arguments must satisfy its schema.
+    fn check_renewed_tool(
+        &self,
+        tools: &[MCPTool],
+        tool_name: &str,
+        arguments: Option<&Map<String, Value>>,
+        invocation: Option<&MCPInvocation>,
+    ) -> Result<()> {
+        let mut matching = tools.iter().filter(|t| t.name == tool_name);
+        let Some(current) = matching.next() else {
+            return Err(AgentsError::user(
+                "Tool is not available in the renewed MCP session.",
+            ));
+        };
+        if matching.next().is_some() {
+            return Err(AgentsError::user(
+                "Tool definition is ambiguous. Rediscover MCP tools.",
+            ));
+        }
+        if let Some(invocation) = invocation {
+            let expected = match &invocation.approval_digest {
+                Some(digest) => digest.clone(),
+                None => tool_definition_digest(&invocation.tool),
+            };
+            if expected != tool_definition_digest(current) {
+                return Err(AgentsError::user(
+                    "Tool definition changed. Rediscover MCP tools.",
+                ));
+            }
+        }
+        self.check_required_parameters(current, tool_name, arguments)
     }
 
     /// Reject a call that omits a parameter the cached tool schema requires, before any request
@@ -1361,6 +1718,16 @@ impl Core {
         else {
             return Ok(());
         };
+        self.check_required_parameters(tool, tool_name, arguments)
+    }
+
+    /// Reject `arguments` that omit a parameter `tool`'s schema requires.
+    fn check_required_parameters(
+        &self,
+        tool: &MCPTool,
+        tool_name: &str,
+        arguments: Option<&Map<String, Value>>,
+    ) -> Result<()> {
         let Some(required) = tool
             .input_schema
             .get("required")
@@ -1390,9 +1757,31 @@ impl Core {
         tool_name: &str,
         arguments: Option<Map<String, Value>>,
         meta: Option<Map<String, Value>>,
+        invocation: Option<MCPInvocation>,
     ) -> Result<Value> {
-        self.validate_required_parameters(tool_name, arguments.as_ref())
-            .await?;
+        // Renew first, so a renewed session is checked below.
+        drop(self.peer().await?);
+        let approved = invocation.as_ref().and_then(|i| i.approval_digest.clone());
+        match &self.renewal {
+            // An approved call checks the session's listing itself, digest first.
+            Some(renewal) if renewal.renewed.load(Ordering::SeqCst) && approved.is_some() => {}
+            Some(renewal) if renewal.renewed.load(Ordering::SeqCst) => {
+                let tools = match self.current_listing() {
+                    Some(tools) => tools,
+                    None => self.list_tools().await?,
+                };
+                self.check_renewed_tool(
+                    &tools,
+                    tool_name,
+                    arguments.as_ref(),
+                    invocation.as_ref(),
+                )?;
+            }
+            _ => {
+                self.validate_required_parameters(tool_name, arguments.as_ref())
+                    .await?;
+            }
+        }
         let mut req = json!({"name": tool_name});
         if let Some(a) = arguments {
             req["arguments"] = Value::Object(a);
@@ -1401,6 +1790,9 @@ impl Core {
             req["_meta"] = Value::Object(m);
         }
         let params: rmcp::model::CallToolRequestParams = serde_json::from_value(req)?;
+        if let (Some(digest), Some(invocation)) = (approved, invocation.as_ref()) {
+            return self.call_approved_tool(&params, &digest, invocation).await;
+        }
 
         // Port of `call_tool`'s retry loop: the budget counts retries, not backoffs, and a
         // failed isolated retry charges the budget on its own.
@@ -1413,13 +1805,21 @@ impl Core {
                 retries_used += 1;
             }
             let allow_isolated_retry = unlimited || retries_used < self.config.max_retry_attempts;
-            match self.call_tool_once(&params, allow_isolated_retry).await {
+            match self
+                .call_tool_once(&params, allow_isolated_retry, invocation.as_ref())
+                .await
+            {
                 Ok(value) => return Ok(value),
                 Err(failure) => {
                     if matches!(failure, CallFailure::Isolated(_)) {
                         retries_used += 1;
                     }
-                    if !unlimited && retries_used >= self.config.max_retry_attempts {
+                    // A call answered with "session expired", or refused before it was sent,
+                    // is never retried.
+                    if self.session_expired()
+                        || matches!(failure, CallFailure::Refused(_))
+                        || (!unlimited && retries_used >= self.config.max_retry_attempts)
+                    {
                         return Err(failure.into_error());
                     }
                     let error = failure.into_error();
@@ -1432,6 +1832,80 @@ impl Core {
         }
     }
 
+    /// The last tool list of the shared session, unless it was invalidated since.
+    fn current_listing(&self) -> Option<Vec<MCPTool>> {
+        if self.cache_state.lock().unwrap().dirty {
+            return None;
+        }
+        self.listed.lock().unwrap().clone()
+    }
+
+    /// Call a tool bound to an agent's approval policy. Port of the approved-call path of
+    /// `call_tool` and `_call_tool_with_session`.
+    ///
+    /// The call goes out once, on the shared session, and only when that session lists exactly
+    /// one tool of this name with the approved definition (a missing or invalidated listing is
+    /// fetched first). It is never retried or replayed on an isolated session: a failure can
+    /// follow a call the server already carried out.
+    async fn call_approved_tool(
+        &self,
+        params: &rmcp::model::CallToolRequestParams,
+        digest: &str,
+        invocation: &MCPInvocation,
+    ) -> Result<Value> {
+        let matches = |tools: &[MCPTool]| {
+            let mut listed = tools.iter().filter(|t| t.name == params.name);
+            matches!(
+                (listed.next(), listed.next()),
+                (Some(tool), None) if tool_definition_digest(tool) == digest
+            )
+        };
+        let peer = self.peer().await?;
+        if self.current_listing().is_none() {
+            // Listed on this session, bypassing any cache. Nothing was sent yet, so a failed
+            // listing is reported as it is.
+            let refresh = self.start_refresh();
+            let tools = self.with_timeout(self.list_tools_on(&peer)).await?;
+            self.publish_tools(refresh, &tools).await;
+        }
+        // The session's current listing decides: one invalidated meanwhile, or an expired
+        // session, refuses the call.
+        let Some(listed) = self
+            .current_listing()
+            .filter(|tools| matches(tools) && !self.session_expired())
+        else {
+            return Err(AgentsError::user(DEFINITION_UNAVAILABLE));
+        };
+        if self
+            .renewal
+            .as_ref()
+            .is_some_and(|r| r.renewed.load(Ordering::SeqCst))
+        {
+            let arguments = params.arguments.clone();
+            self.check_renewed_tool(&listed, &params.name, arguments.as_ref(), Some(invocation))?;
+        }
+        let outcome = self
+            .with_timeout(async {
+                peer.call_tool(params.clone()).await.map_err(|e| match e {
+                    rmcp::ServiceError::Cancelled { .. } => {
+                        AgentsError::mcp_tool_cancelled(format!(
+                            "{}: tool execution was cancelled.",
+                            self.call_prefix(params)
+                        ))
+                    }
+                    e => request_failure(&self.call_prefix(params), e),
+                })
+            })
+            .await;
+        match outcome {
+            Ok(result) => Ok(serde_json::to_value(result)?),
+            Err(error) => {
+                log::warn!(target: crate::logger::LOG_TARGET, "{DELIVERY_UNCERTAIN}");
+                Err(error)
+            }
+        }
+    }
+
     /// One `call_tool` attempt on the shared session, with an optional retry on a fresh one.
     ///
     /// Port of `_call_tool_with_isolated_retry`: a transport failure can mean the shared
@@ -1441,6 +1915,7 @@ impl Core {
         &self,
         params: &rmcp::model::CallToolRequestParams,
         allow_isolated_retry: bool,
+        invocation: Option<&MCPInvocation>,
     ) -> std::result::Result<Value, CallFailure> {
         /// What the shared session produced, before the isolated retry is decided.
         enum SharedOutcome {
@@ -1456,7 +1931,11 @@ impl Core {
             };
             match s.call_tool(params.clone()).await {
                 Ok(result) => SharedOutcome::Done(result),
-                Err(e) if allow_isolated_retry && should_retry_in_isolated_session(&e) => {
+                Err(e)
+                    if allow_isolated_retry
+                        && !self.session_expired()
+                        && should_retry_in_isolated_session(&e) =>
+                {
                     SharedOutcome::NeedsIsolation
                 }
                 Err(rmcp::ServiceError::Cancelled { .. }) => {
@@ -1486,9 +1965,27 @@ impl Core {
             SharedOutcome::NeedsIsolation => {}
         }
         let connection = self
-            .build_connection()
+            .build_connection(true)
             .await
             .map_err(CallFailure::Isolated)?;
+        // With renewal, the isolated session is a new session too: the tool must be there,
+        // unchanged, before it is called. Port of `_call_tool_on_isolated_session`.
+        if let Some(renewal) = &self.renewal
+            && (renewal.renewed.load(Ordering::SeqCst) || invocation.is_some())
+        {
+            let peer = connection.service.peer().clone();
+            let arguments = params.arguments.clone();
+            let checked = match self.list_tools_on(&peer).await {
+                Ok(tools) => self
+                    .check_renewed_tool(&tools, &params.name, arguments.as_ref(), invocation)
+                    .map_err(CallFailure::Refused),
+                Err(e) => Err(CallFailure::Isolated(e)),
+            };
+            if let Err(failure) = checked {
+                connection.close().await;
+                return Err(failure);
+            }
+        }
         let outcome = self
             .with_timeout(async {
                 connection
@@ -1639,6 +2136,8 @@ macro_rules! mcp_server_type {
                 $ty {
                     core: Core {
                         name: name.into(),
+                        renewal: Renewal::for_transport(&TransportSpec::$variant(params.clone())),
+                        listed: std::sync::Mutex::new(None),
                         transport: TransportSpec::$variant(params),
                         config: MCPServerConfig::default(),
                         connection: Mutex::new(None),
@@ -1647,6 +2146,11 @@ macro_rules! mcp_server_type {
                         session_id: Arc::new(std::sync::Mutex::new(None)),
                     },
                 }
+            }
+
+            /// The invocation of `tool_name` on this server in progress, if any.
+            fn invocation(&self, tool_name: &str) -> Option<MCPInvocation> {
+                current_invocation(self as *const Self as *const () as usize, tool_name)
             }
 
             /// Replace all settings.
@@ -1753,7 +2257,10 @@ macro_rules! mcp_server_type {
                 tool_name: &str,
                 arguments: Option<Map<String, Value>>,
             ) -> Result<Value> {
-                self.core.call_tool(tool_name, arguments, None).await
+                let invocation = self.invocation(tool_name);
+                self.core
+                    .call_tool(tool_name, arguments, None, invocation)
+                    .await
             }
             async fn call_tool_with_meta(
                 &self,
@@ -1761,7 +2268,10 @@ macro_rules! mcp_server_type {
                 arguments: Option<Map<String, Value>>,
                 meta: Option<Map<String, Value>>,
             ) -> Result<Value> {
-                self.core.call_tool(tool_name, arguments, meta).await
+                let invocation = self.invocation(tool_name);
+                self.core
+                    .call_tool(tool_name, arguments, meta, invocation)
+                    .await
             }
             async fn cached_tools(&self) -> Option<Vec<MCPTool>> {
                 self.core.tools_cache.lock().await.clone()
@@ -1797,6 +2307,7 @@ macro_rules! mcp_server_type {
                 let mut state = self.core.cache_state.lock().unwrap();
                 state.generation += 1;
                 state.dirty = true;
+                *self.core.listed.lock().unwrap() = None;
             }
         }
     };
@@ -2044,16 +2555,18 @@ impl MCPServerManager {
             .collect()
     }
 
-    /// Close `servers` in reverse order, returning the ones that closed cleanly.
+    /// Close `servers` in reverse order, returning the ones that closed cleanly and the first
+    /// cleanup failure in `servers` order.
     ///
     /// A failure is recorded and the server is left out of the returned list, so a retry never
     /// opens a second connection over a transport that was never closed.
     async fn cleanup_servers(
         &mut self,
         servers: Vec<Arc<dyn MCPServer>>,
-    ) -> Vec<Arc<dyn MCPServer>> {
+    ) -> (Vec<Arc<dyn MCPServer>>, Option<AgentsError>) {
         let timeout = self.cleanup_timeout;
         let mut cleaned: HashSet<usize> = HashSet::new();
+        let mut first_error = None;
         for s in servers.iter().rev() {
             match Self::cleanup_one(timeout, s).await {
                 Ok(()) => {
@@ -2063,13 +2576,16 @@ impl MCPServerManager {
                 Err(e) => {
                     self.connected.remove(&server_id(s));
                     self.record_cleanup_failure(s, &e);
+                    // Walking in reverse, the last failure seen is the first in order.
+                    first_error = Some(e);
                 }
             }
         }
-        servers
+        let cleaned = servers
             .into_iter()
             .filter(|s| cleaned.contains(&server_id(s)))
-            .collect()
+            .collect();
+        (cleaned, first_error)
     }
 
     async fn attempt_connect(&mut self, s: &Arc<dyn MCPServer>) -> Result<()> {
@@ -2183,24 +2699,45 @@ impl MCPServerManager {
 
     /// Retry failed servers (or reconnect all).
     ///
-    /// With `failed_only`, every previously failed server is closed before it is retried, and a
-    /// server whose cleanup fails is not retried at all — its cleanup error stays in
-    /// [`MCPServerManager::errors`].
+    /// The servers retried are closed first, and a server whose cleanup fails is not retried —
+    /// reopening it could leave its old transport open. Its cleanup error stays in
+    /// [`MCPServerManager::errors`] and it is listed in
+    /// [`MCPServerManager::failed_servers`], so a later reconnect closes and retries it.
+    ///
+    /// With `failed_only`, only the previously failed servers are closed and retried; otherwise
+    /// every server is, and the failures are listed in configured order. In strict mode the
+    /// first connect failure is returned; with parallel connects, when every connect succeeded,
+    /// so is a cleanup failure.
     pub async fn reconnect(&mut self, failed_only: bool) -> Result<()> {
         self.validate_lifecycle_timeouts()?;
-        let to_retry = if failed_only {
+        let (to_retry, cleanup_error) = if failed_only {
             let failed: Vec<Arc<dyn MCPServer>> =
                 self.failed.iter().map(|(s, _)| s.clone()).collect();
             self.cleanup_servers(failed).await
         } else {
-            self.cleanup_all().await;
-            self.failed.clear();
             self.cleanup_errors.clear();
-            self.servers.clone()
+            let (cleaned, cleanup_error) = self.cleanup_servers(self.servers.clone()).await;
+            self.failed = self.cleanup_errors.clone();
+            (cleaned, cleanup_error)
         };
         let to_retry = self.servers_to_connect(&to_retry);
         let error = self.connect_servers(&to_retry).await;
+        if !failed_only {
+            let position = |s: &Arc<dyn MCPServer>| {
+                self.servers
+                    .iter()
+                    .position(|configured| server_id(configured) == server_id(s))
+            };
+            let mut failed = std::mem::take(&mut self.failed);
+            failed.sort_by_key(|(s, _)| position(s));
+            self.failed = failed;
+        }
         self.refresh_active();
+        let error = match (error, cleanup_error) {
+            (Some(e), _) => Some(e),
+            (None, Some(e)) if self.connect_in_parallel && !failed_only => Some(e),
+            _ => None,
+        };
         match error {
             Some(e) if self.strict => Err(e),
             _ => Ok(()),
@@ -2305,5 +2842,34 @@ mod backoff_tests {
     #[test]
     fn a_runaway_exponent_does_not_panic() {
         assert!(backoff_delay(1.0, None, u32::MAX) >= Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod definition_digest_tests {
+    use super::{MCPTool, tool_definition_digest};
+    use serde_json::json;
+
+    /// The digest Python's `_tool_definition_digest` gives the same definition (`model_dump` of
+    /// the fields the server set, `json.dumps(sort_keys=True, separators=(",", ":"))`, ASCII
+    /// escapes for the non-ASCII description), so both SDKs bind an approval to the same value.
+    #[test]
+    fn a_definition_digests_as_python_digests_it() {
+        let tool = MCPTool::from_value(&json!({
+            "name": "lookup",
+            "description": "Tìm kiếm ☃",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"q": {"type": "string"}},
+                "required": ["q"],
+            },
+            "annotations": {"readOnlyHint": true},
+            "_meta": {"z": 1, "a": [1, 2]},
+        }))
+        .unwrap();
+        assert_eq!(
+            tool_definition_digest(&tool),
+            "2a88258d3987119d75413524ca15fb4fb6e20e4d90bfa5b3fb6822c1353eace9"
+        );
     }
 }

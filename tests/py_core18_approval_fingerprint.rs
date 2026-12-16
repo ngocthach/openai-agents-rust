@@ -272,8 +272,8 @@ async fn decision_after_state_round_trip_stays_bound_to_the_asking_tool() {
 }
 
 /// `test_context_converters_preserve_distinct_same_named_owners`: two decisions of same-named
-/// owners about distinct capabilities both survive transport, and a name-only query cannot
-/// choose between their sticky decisions.
+/// owners about distinct capabilities both survive transport. The reviewed call ids identify
+/// their owners; a name-only query about an undecided id cannot choose between their defaults.
 #[test]
 fn context_converters_preserve_distinct_same_named_owners() {
     for converter in ["python", "json"] {
@@ -293,11 +293,23 @@ fn context_converters_preserve_distinct_same_named_owners() {
         let restored = convert(&convert(&ctx, converter), converter);
         assert_eq!(
             restored.is_tool_approved("same-name", "operate", "call-0"),
+            Some(true),
+            "{converter}"
+        );
+        assert_eq!(
+            restored
+                .rejection_message("same-name", "operate", "call-1")
+                .as_deref(),
+            Some("Second owner"),
+            "{converter}"
+        );
+        assert_eq!(
+            restored.is_tool_approved("same-name", "operate", "future"),
             None,
             "{converter}"
         );
         assert_eq!(
-            restored.rejection_message("same-name", "operate", "call-1"),
+            restored.rejection_message("same-name", "operate", "future"),
             None,
             "{converter}"
         );
@@ -645,9 +657,7 @@ fn bound_approvals_round_trip_through_json() {
     assert_eq!(
         text["owner\u{1}operate"],
         json!({
-            "approved_always": false,
             "approved_call_ids": ["plain"],
-            "rejected_always": false,
             "rejected_call_ids": [],
             "rejection_messages": {},
         })
@@ -660,7 +670,7 @@ fn bound_approvals_round_trip_through_json() {
         .find(|k| k.starts_with(&format!("owner\u{1}operate\u{3}{fp}\u{4}")))
         .expect("an owner-bound key")
         .clone();
-    assert_eq!(text[&live_key]["approved_always"], json!(true));
+    assert_eq!(text[&live_key]["default_decision"], json!(true));
     let back: ApprovalsState = serde_json::from_value(text).unwrap();
     assert_eq!(back, approvals);
 

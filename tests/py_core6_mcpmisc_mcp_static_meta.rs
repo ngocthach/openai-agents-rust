@@ -1,6 +1,7 @@
 //! Parity ports of `test_to_function_tool_passes_static_mcp_meta` and
 //! `test_to_function_tool_merges_static_mcp_meta_with_resolver` from `tests/mcp/test_mcp_util.py`:
-//! the `_meta` a tool carries is sent with every call, and the resolver's keys never override it.
+//! the `_meta` a tool carries is sent with every call as a default, and the server's resolver
+//! overrides the keys it shares with it.
 #![allow(
     clippy::field_reassign_with_default,
     clippy::await_holding_lock,
@@ -85,7 +86,7 @@ async fn to_function_tool_merges_static_mcp_meta_with_resolver() {
     let metas = server.tool_metas();
     assert_eq!(
         metas.last().cloned().flatten().map(Value::Object),
-        Some(json!({"request_id": "req-123", "locale": "en", "extra": "value"}))
+        Some(json!({"request_id": "req-123", "locale": "ja", "extra": "value"}))
     );
     let seen = captured.lock().unwrap();
     assert_eq!(seen.len(), 1);

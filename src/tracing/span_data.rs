@@ -34,6 +34,9 @@ pub enum SpanData {
         model: Option<String>,
         model_config: Option<Value>,
         usage: Option<Value>,
+        /// The SDK-converted tool definitions offered for this generation, handoffs included.
+        /// Recorded only when tracing includes data; dropped from the hosted ingest payload.
+        tools: Option<Value>,
     },
     /// A Responses API call.
     Response {
@@ -155,14 +158,21 @@ impl SpanData {
                 model,
                 model_config,
                 usage,
-            } => json!({
-                "type": "generation",
-                "input": input,
-                "output": output,
-                "model": model,
-                "model_config": model_config,
-                "usage": usage,
-            }),
+                tools,
+            } => {
+                let mut v = json!({
+                    "type": "generation",
+                    "input": input,
+                    "output": output,
+                    "model": model,
+                    "model_config": model_config,
+                    "usage": usage,
+                });
+                if let Some(tools) = tools {
+                    v["tools"] = tools.clone();
+                }
+                v
+            }
             SpanData::Response {
                 response_id, usage, ..
             } => json!({

@@ -27,10 +27,15 @@ fn contents(items: &[InputItem]) -> Vec<String> {
 
 /// Insert a row that is not valid JSON, the way the Python tests do with a raw cursor.
 fn insert_corrupt_row(db: &std::path::Path, session_id: &str) {
+    insert_raw_row(db, session_id, "not valid json {{{");
+}
+
+/// Store `message_data` verbatim, as another client or a hand edit could.
+fn insert_raw_row(db: &std::path::Path, session_id: &str, message_data: &str) {
     let conn = rusqlite::Connection::open(db).unwrap();
     conn.execute(
         "INSERT INTO agent_messages (session_id, message_data) VALUES (?, ?)",
-        rusqlite::params![session_id, "not valid json {{{"],
+        rusqlite::params![session_id, message_data],
     )
     .unwrap();
 }
@@ -432,29 +437,87 @@ async fn pop_item_only_affects_its_own_session() {
 
 #[tokio::test]
 async fn pop_item_skips_a_corrupt_newest_row() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("c.db");
-    let session = SqliteSession::open("pop_corrupt", &path).unwrap();
-    session.add_items(vec![user("valid")]).await.unwrap();
-    insert_corrupt_row(&path, "pop_corrupt");
+    // A malformed row and a JSON `null` are both dropped on the way to a readable item.
+    for message_data in ["not valid json {{{", "null"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.db");
+        let session = SqliteSession::open("pop_corrupt", &path).unwrap();
+        session.add_items(vec![user("valid")]).await.unwrap();
+        insert_raw_row(&path, "pop_corrupt", message_data);
 
-    let popped = session.pop_item().await.unwrap().unwrap();
-    assert_eq!(item_text(&popped), "valid");
-    assert!(session.get_items(None).await.unwrap().is_empty());
+        let popped = session.pop_item().await.unwrap().unwrap();
+        assert_eq!(item_text(&popped), "valid", "{message_data}");
+        assert!(session.get_items(None).await.unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
 async fn pop_item_returns_none_after_dropping_only_corrupt_rows() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("c.db");
-    let session = SqliteSession::open("pop_only_corrupt", &path).unwrap();
-    // The row references a session that does not exist yet, so create it first.
-    session.add_items(vec![user("seed")]).await.unwrap();
-    session.pop_item().await.unwrap();
-    insert_corrupt_row(&path, "pop_only_corrupt");
+    for message_data in ["not valid json {{{", "null"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.db");
+        let session = SqliteSession::open("pop_only_corrupt", &path).unwrap();
+        // The row references a session that does not exist yet, so create it first.
+        session.add_items(vec![user("seed")]).await.unwrap();
+        session.pop_item().await.unwrap();
+        insert_raw_row(&path, "pop_only_corrupt", message_data);
 
+        assert!(
+            session.pop_item().await.unwrap().is_none(),
+            "{message_data}"
+        );
+        assert!(session.get_items(None).await.unwrap().is_empty());
+    }
+}
+
+/// `test_sqlite_session_pop_item_preserves_falsey_non_null_rows`: only `null` is skipped; other
+/// falsey JSON values are still items.
+#[tokio::test]
+async fn pop_item_returns_falsey_rows_that_are_not_null() {
+    for (message_data, expected) in [
+        ("false", json!(false)),
+        ("0", json!(0)),
+        ("[]", json!([])),
+        ("\"\"", json!("")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.db");
+        let session = SqliteSession::open("falsey", &path).unwrap();
+        session.add_items(vec![user("older")]).await.unwrap();
+        insert_raw_row(&path, "falsey", message_data);
+
+        let popped = session.pop_item().await.unwrap().unwrap();
+        assert_eq!(popped.as_value(), &expected, "{message_data}");
+        assert_eq!(
+            contents(&session.get_items(None).await.unwrap()),
+            vec!["older"]
+        );
+    }
+}
+
+/// `test_sqlite_session_pop_item_skips_middle_null_row`.
+#[tokio::test]
+async fn pop_item_skips_a_null_row_between_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.db");
+    let session = SqliteSession::open("middle-null", &path).unwrap();
+    session.add_items(vec![user("older")]).await.unwrap();
+    insert_raw_row(&path, "middle-null", "null");
+    session.add_items(vec![assistant("newer")]).await.unwrap();
+
+    assert_eq!(
+        item_text(&session.pop_item().await.unwrap().unwrap()),
+        "newer"
+    );
+    assert_eq!(
+        contents(&session.get_items(None).await.unwrap()),
+        vec!["older"]
+    );
+    assert_eq!(
+        item_text(&session.pop_item().await.unwrap().unwrap()),
+        "older"
+    );
     assert!(session.pop_item().await.unwrap().is_none());
-    assert!(session.get_items(None).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -492,19 +555,29 @@ async fn get_items_honours_an_explicit_limit() {
 
 #[tokio::test]
 async fn get_items_limit_counts_valid_items_past_corrupt_newest_rows() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("lc.db");
-    let session = SqliteSession::open("limit_corrupt", &path).unwrap();
-    session
-        .add_items(vec![user("valid 0"), assistant("valid 1"), user("valid 2")])
-        .await
-        .unwrap();
-    insert_corrupt_row(&path, "limit_corrupt");
+    // A malformed row and a JSON `null` are both skipped, by limited and full reads alike.
+    for message_data in ["not valid json {{{", "null"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lc.db");
+        let session = SqliteSession::open("limit_corrupt", &path).unwrap();
+        session
+            .add_items(vec![user("valid 0"), assistant("valid 1"), user("valid 2")])
+            .await
+            .unwrap();
+        insert_raw_row(&path, "limit_corrupt", message_data);
 
-    assert_eq!(
-        contents(&session.get_items(Some(2)).await.unwrap()),
-        vec!["valid 1", "valid 2"]
-    );
+        let limited = session.get_items(Some(2)).await.unwrap();
+        assert_eq!(
+            contents(&limited),
+            vec!["valid 1", "valid 2"],
+            "{message_data}"
+        );
+        assert_eq!(
+            contents(&session.get_items(None).await.unwrap()),
+            vec!["valid 0", "valid 1", "valid 2"],
+            "{message_data}"
+        );
+    }
 }
 
 #[tokio::test]

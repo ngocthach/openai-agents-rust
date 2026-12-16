@@ -782,8 +782,9 @@ async fn rebased_symlink_that_escapes_through_a_link_stays_absolute() {
         workspace.join("via_loop"),
     );
     symlink("a/link", workspace.join("b"));
+    std::fs::write(workspace.join("a").join("data"), "inside").expect("write a/data");
     symlink(
-        workspace.join("b").join("a"),
+        workspace.join("b").join("a").join("data"),
         workspace.join("a").join("fine"),
     );
 
@@ -819,8 +820,65 @@ async fn rebased_symlink_that_escapes_through_a_link_stays_absolute() {
             .join("etc")
             .to_string_lossy()
     );
-    // `..` after `b -> a/link -> ..` lands on the root, so `b/a` is provably inside.
-    assert_eq!(link_target(&members, "a/fine"), "../b/a");
+    // `b -> a/link -> ..` lands on the root, so `b/a/data` names the archived file.
+    assert_eq!(link_target(&members, "a/fine"), "../b/a/data");
+}
+
+/// Python: `test_directory_rebase_does_not_enable_relative_link_escape`.
+///
+/// A link to a directory (or to the root itself) keeps its absolute target: rebased, it would
+/// let another relative link climb through it and out of the restored workspace.
+#[tokio::test]
+async fn directory_rebase_does_not_enable_relative_link_escape() {
+    for target_name in ["", "nested"] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir_all(workspace.join("nested")).expect("create nested");
+        let target = if target_name.is_empty() {
+            workspace.clone()
+        } else {
+            workspace.join(target_name)
+        };
+        symlink(&target, workspace.join("alias"));
+        symlink("alias/../outside.txt", workspace.join("escape"));
+
+        let archive = session_at(&workspace)
+            .persist_workspace()
+            .await
+            .expect("persist");
+        let members = read_tar_members(&archive).expect("read members");
+        assert_eq!(
+            link_target(&members, "alias"),
+            target.to_string_lossy(),
+            "target={target_name:?}"
+        );
+        assert_eq!(
+            link_target(&members, "escape"),
+            "alias/../outside.txt",
+            "target={target_name:?}"
+        );
+
+        let restored = dir.path().join("restored");
+        std::fs::create_dir(&restored).expect("create restored root");
+        let error = session_at(&restored)
+            .hydrate_workspace(&archive)
+            .await
+            .expect_err("the absolute link is refused");
+        assert_eq!(
+            error.code,
+            ErrorCode::WorkspaceArchiveWriteError,
+            "target={target_name:?}: {}",
+            error.message
+        );
+        assert!(
+            !restored.join("alias").is_symlink(),
+            "target={target_name:?}"
+        );
+        assert!(
+            !restored.join("escape").is_symlink(),
+            "target={target_name:?}"
+        );
+    }
 }
 
 /// Python: `test_rebased_symlink_through_components_the_snapshot_does_not_create_stays_absolute`.
@@ -925,6 +983,7 @@ fn create_op(path: &str, diff: &str) -> ApplyPatchOperation {
         path: path.to_string(),
         diff: Some(diff.to_string()),
         move_to: None,
+        call_id: None,
     }
 }
 

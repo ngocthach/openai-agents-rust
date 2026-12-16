@@ -833,6 +833,7 @@ async fn does_not_retry_after_client_initiated_close() {
             stream: false,
             previous_response_id: None,
             conversation_id: None,
+            has_hosted_mcp: false,
         })
         .expect("advice");
     assert_eq!(advice.suggested, Some(false));
@@ -871,6 +872,7 @@ async fn close_during_failing_handshake_prevents_retry() {
             stream: false,
             previous_response_id: None,
             conversation_id: None,
+            has_hosted_mcp: false,
         })
         .expect("advice");
     assert!(advice.normalized.expect("normalized").is_abort);
@@ -1001,6 +1003,7 @@ async fn partial_receive_timeout_is_unsafe_to_replay() {
             stream: false,
             previous_response_id: None,
             conversation_id: None,
+            has_hosted_mcp: false,
         })
         .expect("advice");
     assert_eq!(advice.suggested, Some(false));
@@ -1064,6 +1067,7 @@ async fn connect_timeout_is_applied_and_safe_to_replay() {
             stream: false,
             previous_response_id: Some("resp_prev"),
             conversation_id: None,
+            has_hosted_mcp: false,
         })
         .expect("advice");
     assert_eq!(advice.suggested, Some(true));

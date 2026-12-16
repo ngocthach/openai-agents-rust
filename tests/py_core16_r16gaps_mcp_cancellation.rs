@@ -131,10 +131,7 @@ async fn inner_cancellation_is_a_named_error_and_a_default_tool_message() {
             _ => None,
         })
         .expect("a tool output item");
-    assert_eq!(
-        output,
-        json!("An error occurred while running the tool. Please try again.")
-    );
+    assert_eq!(output, json!("An error occurred while running the tool."));
     assert_eq!(*asked.lock().unwrap(), 0);
 
     let _ = to_function_tool::<()>;

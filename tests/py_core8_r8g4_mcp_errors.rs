@@ -769,6 +769,8 @@ fn tolerant(url: String, ignore: bool) -> MCPServerStreamableHttp {
 
 #[tokio::test]
 async fn a_failed_initialized_notification_is_tolerated_only_when_asked() {
+    // Its warnings would otherwise land in a concurrent test's captured log.
+    let _guard = LOG_LOCK.lock().await;
     // test_initialized_notification_failure_returns_synthetic_success and
     // test_initialized_notification_transport_exception_returns_synthetic_success, plus the
     // default (strict) behaviour they are the opt-out of.
@@ -789,6 +791,8 @@ async fn a_failed_initialized_notification_is_tolerated_only_when_asked() {
 
 #[tokio::test]
 async fn the_tolerant_transport_preserves_other_failures() {
+    // Its warnings would otherwise land in a concurrent test's captured log.
+    let _guard = LOG_LOCK.lock().await;
     // test_transport_preserves_non_initialized_failures
     let (url, _log) = spawn_mcp(Arc::new(|m: &str, p: &Value| match m {
         "initialize" => McpReply::Result(initialize_result(p)),
@@ -831,6 +835,49 @@ async fn the_ignored_initialized_failure_log_hides_url_credentials() {
         }
     }
     reset_dont_log_tool_data();
+}
+
+/// `test_initialized_notification_transport_exception_hides_url_credentials_in_log` (failure
+/// kinds): the warning names only a fixed diagnostic for the failure, never the error's text.
+#[tokio::test]
+async fn the_ignored_initialized_failure_logs_only_a_fixed_diagnostic() {
+    let _guard = LOG_LOCK.lock().await;
+    install_capture();
+    for (reply, expected) in [
+        (
+            (|| McpReply::Status(401)) as fn() -> McpReply,
+            "HTTP error 401",
+        ),
+        (|| McpReply::Status(503), "HTTP error 503"),
+        (|| McpReply::Drop, "DROP"),
+    ] {
+        RECORDS.lock().unwrap().clear();
+        let (url, _log) = spawn_mcp(rejects_initialized(reply)).await;
+        let server = tolerant(url, true);
+        server.connect().await.unwrap();
+        server.cleanup().await.unwrap();
+        let records = RECORDS.lock().unwrap().clone();
+        let warning = records
+            .iter()
+            .find_map(|(_, text)| {
+                text.strip_prefix("Ignoring failed MCP initialized notification: ")
+            })
+            .unwrap_or_else(|| panic!("{records:?}"))
+            .to_string();
+        if expected == "DROP" {
+            assert!(
+                [
+                    "Connection lost. The server may have disconnected.",
+                    "Connection timeout.",
+                    "Request failed.",
+                ]
+                .contains(&warning.as_str()),
+                "{warning}"
+            );
+        } else {
+            assert_eq!(warning, expected);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

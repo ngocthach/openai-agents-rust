@@ -11,7 +11,10 @@
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-use openai_agents_sdk::debug::{reset_dont_log_model_data, set_dont_log_model_data};
+use openai_agents_sdk::debug::{
+    reset_dont_log_model_data, reset_dont_log_tool_data, set_dont_log_model_data,
+    set_dont_log_tool_data,
+};
 use openai_agents_sdk::realtime::{
     OpenAIRealtimeWebSocketModel, RealtimeModel, RealtimeModelEvent, RealtimeModelEvents,
     RealtimeModelSendEvent,
@@ -54,8 +57,10 @@ fn sink() -> &'static LogSink {
 struct PolicyGuard;
 
 impl PolicyGuard {
-    fn set(model_redacted: bool) -> Self {
-        set_dont_log_model_data(model_redacted);
+    /// Set both redaction flags: these logs carry model and tool data, so either one hides them.
+    fn set(redacted: bool) -> Self {
+        set_dont_log_model_data(redacted);
+        set_dont_log_tool_data(redacted);
         PolicyGuard
     }
 }
@@ -63,6 +68,7 @@ impl PolicyGuard {
 impl Drop for PolicyGuard {
     fn drop(&mut self) {
         reset_dont_log_model_data();
+        reset_dont_log_tool_data();
     }
 }
 

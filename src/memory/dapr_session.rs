@@ -483,7 +483,7 @@ fn decode_message_array(body: &str) -> Option<Vec<String>> {
 /// Decode serialized items, skipping corrupted entries.
 fn decode_items(raw: &[String]) -> Vec<InputItem> {
     raw.iter()
-        .filter_map(|r| serde_json::from_str(r).ok().map(InputItem))
+        .filter_map(|r| super::decode_stored_item(r))
         .collect()
 }
 

@@ -705,6 +705,11 @@ fn converter_replays_reasoning_content_for_file_search_call_with_hook() {
         assistant["tool_calls"][0]["function"]["name"],
         "file_search_call"
     );
+    assert_eq!(
+        messages.last().unwrap(),
+        &json!({"role": "tool", "tool_call_id": "__fake_file_search_id__",
+                "content": "[tool output omitted]"})
+    );
 }
 
 #[test]

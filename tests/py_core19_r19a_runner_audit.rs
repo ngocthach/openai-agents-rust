@@ -51,7 +51,7 @@ async fn run_streamed(agent: Agent<()>) -> (Option<String>, usize) {
     (result.final_output_text(), result.raw_responses.len())
 }
 
-const DEFAULT_FAILURE: &str = "An error occurred while running the tool. Please try again.";
+const DEFAULT_FAILURE: &str = "An error occurred while running the tool.";
 
 /// Python: `test_streamed_parallel_tool_call_with_cancelled_sibling_reaches_final_output`.
 #[tokio::test]

@@ -308,7 +308,7 @@ impl Session for SqliteSession {
                         fetched.reverse();
                         let valid: Vec<String> = fetched
                             .into_iter()
-                            .filter(|r| serde_json::from_str::<Value>(r).is_ok())
+                            .filter(|r| stored_item(r).is_some())
                             .collect();
                         if valid.len() >= n {
                             break valid[valid.len() - n..].to_vec();
@@ -334,7 +334,7 @@ impl Session for SqliteSession {
             };
             Ok(rows
                 .into_iter()
-                .filter_map(|r| serde_json::from_str(&r).ok().map(InputItem))
+                .filter_map(|r| stored_item(&r).map(InputItem))
                 .collect())
         })
         .await
@@ -429,8 +429,9 @@ impl Session for SqliteSession {
                     params![id],
                 )
                 .map_err(sql_err)?;
-                let Ok(value) = serde_json::from_str(&data) else {
-                    // Corrupted row: commit its removal and keep looking for a readable item.
+                let Some(value) = stored_item(&data) else {
+                    // A corrupted or JSON `null` row: commit its removal and keep looking for a
+                    // readable item.
                     tx.commit().map_err(sql_err)?;
                     continue;
                 };
@@ -632,6 +633,14 @@ pub(super) fn prune_prefix_before(
 /// history. Saturates rather than wrapping, since `usize::MAX` is a natural "everything".
 pub(super) fn window_limit(limit: usize) -> i64 {
     i64::try_from(limit).unwrap_or(i64::MAX).saturating_add(1)
+}
+
+/// A stored row read back as a history item, or `None` when it is unreadable. A JSON `null`
+/// (written by hand or by another client) is no item either, so history reads skip it.
+fn stored_item(raw: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .filter(|value| !value.is_null())
 }
 
 /// Build a snapshot from `(row id, message JSON)` pairs, oldest first.

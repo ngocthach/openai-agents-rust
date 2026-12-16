@@ -321,6 +321,26 @@ pub struct RunConfig<C> {
     pub tool_post_invoke_wait: Option<std::time::Duration>,
     /// Unknown tool handling.
     pub tool_not_found_behavior: ToolNotFoundBehavior,
+    /// Run the destination agent's own input guardrails before its first model call after each
+    /// handoff. Off by default, when a handoff skips them.
+    ///
+    /// These checks block even when a guardrail normally runs in parallel, and run-level input
+    /// guardrails do not run again. With local history they see the destination's input after
+    /// the handoff and model input filters. With a fresh `auto_previous_response_id` chain they
+    /// also see earlier items from this run, including tool results already sent to the server.
+    /// Source tools, handoff callbacks and destination setup may already have run.
+    ///
+    /// A guarded handoff fails with a user error before the destination's first model call when
+    /// its full history cannot be checked: a `conversation_id`, a starting
+    /// `previous_response_id`, a resumed server-managed chain, server item references, request
+    /// overrides of history or input, or a server chain whose initial input a context rewrite
+    /// changed or whose deduplication dropped a different version of an item. Combining this
+    /// option with server-managed history and `call_model_input_filter` fails before the run.
+    ///
+    /// A run state records that this option is required: resuming it without the option fails
+    /// before any work, and the same state can be retried with it. A snapshot taken during a
+    /// guarded transfer, before the destination's first response, cannot be resumed.
+    pub run_handoff_input_guardrails: bool,
 }
 
 impl<C> Clone for RunConfig<C> {
@@ -352,6 +372,7 @@ impl<C> Clone for RunConfig<C> {
             tool_not_found_behavior: self.tool_not_found_behavior,
             tool_name_collision_policy: self.tool_name_collision_policy,
             output_guardrail_blocked_message: self.output_guardrail_blocked_message.clone(),
+            run_handoff_input_guardrails: self.run_handoff_input_guardrails,
         }
     }
 }
@@ -403,6 +424,7 @@ impl<C> Default for RunConfig<C> {
             tool_not_found_behavior: ToolNotFoundBehavior::RaiseError,
             tool_name_collision_policy: ToolNameCollisionPolicy::Warn,
             output_guardrail_blocked_message: None,
+            run_handoff_input_guardrails: false,
         }
     }
 }
@@ -565,6 +587,13 @@ impl<C: Send + Sync + 'static> RunConfig<C> {
     /// Set the reasoning item id policy.
     pub fn with_reasoning_item_id_policy(mut self, policy: ReasoningItemIdPolicy) -> Self {
         self.reasoning_item_id_policy = policy;
+        self
+    }
+
+    /// Check each handoff destination's input guardrails before its first model call. See
+    /// [`RunConfig::run_handoff_input_guardrails`].
+    pub fn with_run_handoff_input_guardrails(mut self, run: bool) -> Self {
+        self.run_handoff_input_guardrails = run;
         self
     }
 }

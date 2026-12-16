@@ -338,6 +338,18 @@ pub trait SandboxSession: Send + Sync + fmt::Debug {
         self.read_file_as(path, user).await
     }
 
+    /// Read enough of a file as `user` to show that it exists and is readable; the bytes
+    /// returned may be only a prefix. Mirrors Python's `_read_for_availability`: the default is
+    /// the ordinary read, and a backend whose ordinary read downloads the whole file may read a
+    /// bounded prefix instead.
+    async fn read_for_availability(
+        &self,
+        path: &str,
+        user: Option<&User>,
+    ) -> SandboxResult<Vec<u8>> {
+        self.read_file_as(path, user).await
+    }
+
     /// Write a file as `user`, so the file ends up owned by them.
     ///
     /// The contents travel base64-encoded, so arbitrary binary content and shell metacharacters
@@ -366,102 +378,30 @@ pub trait SandboxSession: Send + Sync + fmt::Debug {
         user: Option<&User>,
         exclusive: bool,
     ) -> SandboxResult<()> {
-        /// Bytes of base64 per command, comfortably inside the single-argument limit.
-        const CHUNK_BYTES: usize = 48 * 1024;
-
         let Some(user) = user else {
             return self.write_file(path, contents).await;
         };
-        let path = self.normalize_path_for_write(path)?;
-        let encoded = {
-            use base64::Engine as _;
-            base64::engine::general_purpose::STANDARD.encode(contents)
-        };
-        let staging = format!("{path}.openai-agents-write");
-        let quoted_path = shell_quote(&path);
-        let quoted_staging = shell_quote(&staging);
+        write_file_as_user(self, path, contents, user, exclusive, false).await
+    }
 
-        let run = async |command: String| -> SandboxResult<ExecResult> {
-            self.exec(
-                ExecRequest::argv(["sh", "-lc", command.as_str()])
-                    .with_shell(ExecShell::None)
-                    .with_user(Some(user.clone())),
-            )
-            .await
-        };
-        let failed = |action: &str, result: &ExecResult| {
-            SandboxError::new(
-                ErrorCode::WorkspaceWriteTypeError,
-                format!(
-                    "`{}` could not {action} `{path}` as `{}`: {}",
-                    self.backend_id(),
-                    user.name,
-                    result.stderr_text().trim()
-                ),
-            )
-        };
-
-        // `write_file` creates parent directories, so the run-as form has to as well.
-        let prepared = run(format!(
-            "mkdir -p -- \"$(dirname {quoted_path})\" && : > {quoted_staging}"
+    /// Create a file only its owner can read, failing if the name exists.
+    ///
+    /// Mirrors Python's `_write_new_file(owner_only=True)`, which the apply_patch editor uses to
+    /// stage copied file content during an alias move: the content may come from a private file,
+    /// so the staged copy has to be private from the moment it exists. That needs a native
+    /// primitive that sets the mode at creation, so the default refuses rather than writing a
+    /// copy anyone could read.
+    async fn write_new_private_file(
+        &self,
+        path: &str,
+        contents: &[u8],
+        user: Option<&User>,
+    ) -> SandboxResult<()> {
+        let _ = (path, contents, user);
+        Err(SandboxError::new(
+            ErrorCode::WorkspaceWriteTypeError,
+            "This backend does not support owner-only alias staging",
         ))
-        .await?;
-        if !prepared.ok() {
-            // Say *why* the path cannot be written as this user, rather than only that it
-            // could not be: a missing parent and an unwritable one look identical otherwise.
-            self.check_write_access(&path, Some(user)).await?;
-            return Err(failed("prepare", &prepared));
-        }
-
-        let chunks: Vec<&str> = if encoded.is_empty() {
-            Vec::new()
-        } else {
-            encoded
-                .as_bytes()
-                .chunks(CHUNK_BYTES)
-                .map(|chunk| {
-                    // base64 is ASCII, so every chunk is a valid string.
-                    std::str::from_utf8(chunk).unwrap_or_default()
-                })
-                .collect()
-        };
-        for chunk in chunks {
-            let appended = run(format!(
-                "printf %s {} | base64 -d >> {quoted_staging}",
-                shell_quote(chunk)
-            ))
-            .await?;
-            if !appended.ok() {
-                let _ = run(format!("rm -f -- {quoted_staging}")).await;
-                return Err(failed("write", &appended));
-            }
-        }
-
-        if exclusive {
-            let linked = run(format!(
-                "ln -- {quoted_staging} {quoted_path} && rm -f -- {quoted_staging}"
-            ))
-            .await?;
-            if !linked.ok() {
-                let occupied = run(format!("[ -e {quoted_path} ] || [ -L {quoted_path} ]")).await?;
-                let _ = run(format!("rm -f -- {quoted_staging}")).await;
-                if occupied.ok() {
-                    return Err(SandboxError::new(
-                        ErrorCode::ApplyPatchInvalidPath,
-                        format!("`{path}` already exists"),
-                    ));
-                }
-                return Err(failed("write", &linked));
-            }
-            return Ok(());
-        }
-
-        let moved = run(format!("mv -- {quoted_staging} {quoted_path}")).await?;
-        if !moved.ok() {
-            let _ = run(format!("rm -f -- {quoted_staging}")).await;
-            return Err(failed("write", &moved));
-        }
-        Ok(())
     }
 
     /// Create a directory as `user`, so it ends up owned by them.
@@ -1072,6 +1012,19 @@ pub trait SandboxSession: Send + Sync + fmt::Debug {
         Ok(helper.install_path.clone())
     }
 
+    /// The command that runs the workspace fingerprint helper; the helper's arguments follow it.
+    ///
+    /// Mirrors Python's `_workspace_fingerprint_helper_command`: by default the helper is
+    /// installed inside the sandbox and run from there. A backend whose "sandbox" is the host
+    /// itself overrides this, so nothing is executed from a shared install directory another
+    /// local user could write to.
+    async fn workspace_fingerprint_helper_command(&self) -> SandboxResult<Vec<String>> {
+        let helper_path = self
+            .ensure_runtime_helper_installed(&WORKSPACE_FINGERPRINT_HELPER)
+            .await?;
+        Ok(vec![helper_path])
+    }
+
     /// Validate a path against the sandbox's own filesystem before an operation touches it.
     ///
     /// Mirrors Python's `_validate_remote_path_access`. The lexical check cannot see a symlink
@@ -1671,6 +1624,116 @@ pub fn workspace_resume_mount_skip_relpaths(manifest: &Manifest, root: &str) -> 
         .collect()
 }
 
+/// Write `contents` to `path` as `user` through `exec`, staging the bytes beside the target.
+///
+/// With `exclusive`, the stage is hard-linked into place, so an existing name is never touched.
+/// With `owner_only`, the stage is created under `umask 077`, so the file is private from the
+/// moment it exists and the link keeps that mode.
+pub(crate) async fn write_file_as_user<S: SandboxSession + ?Sized>(
+    session: &S,
+    path: &str,
+    contents: &[u8],
+    user: &User,
+    exclusive: bool,
+    owner_only: bool,
+) -> SandboxResult<()> {
+    /// Bytes of base64 per command, comfortably inside the single-argument limit.
+    const CHUNK_BYTES: usize = 48 * 1024;
+
+    let path = session.normalize_path_for_write(path)?;
+    let encoded = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(contents)
+    };
+    let staging = format!("{path}.openai-agents-write");
+    let quoted_path = shell_quote(&path);
+    let quoted_staging = shell_quote(&staging);
+
+    let run = async |command: String| -> SandboxResult<ExecResult> {
+        session
+            .exec(
+                ExecRequest::argv(["sh", "-lc", command.as_str()])
+                    .with_shell(ExecShell::None)
+                    .with_user(Some(user.clone())),
+            )
+            .await
+    };
+    let failed = |action: &str, result: &ExecResult| {
+        SandboxError::new(
+            ErrorCode::WorkspaceWriteTypeError,
+            format!(
+                "`{}` could not {action} `{path}` as `{}`: {}",
+                session.backend_id(),
+                user.name,
+                result.stderr_text().trim()
+            ),
+        )
+    };
+
+    // `write_file` creates parent directories, so the run-as form has to as well.
+    let umask = if owner_only { "umask 077 && " } else { "" };
+    let prepared = run(format!(
+        "mkdir -p -- \"$(dirname {quoted_path})\" && {umask}: > {quoted_staging}"
+    ))
+    .await?;
+    if !prepared.ok() {
+        // Say *why* the path cannot be written as this user, rather than only that it
+        // could not be: a missing parent and an unwritable one look identical otherwise.
+        session.check_write_access(&path, Some(user)).await?;
+        return Err(failed("prepare", &prepared));
+    }
+
+    let chunks: Vec<&str> = if encoded.is_empty() {
+        Vec::new()
+    } else {
+        encoded
+            .as_bytes()
+            .chunks(CHUNK_BYTES)
+            .map(|chunk| {
+                // base64 is ASCII, so every chunk is a valid string.
+                std::str::from_utf8(chunk).unwrap_or_default()
+            })
+            .collect()
+    };
+    for chunk in chunks {
+        let appended = run(format!(
+            "printf %s {} | base64 -d >> {quoted_staging}",
+            shell_quote(chunk)
+        ))
+        .await?;
+        if !appended.ok() {
+            let _ = run(format!("rm -f -- {quoted_staging}")).await;
+            return Err(failed("write", &appended));
+        }
+    }
+
+    if exclusive {
+        let linked = run(format!(
+            "ln -- {quoted_staging} {quoted_path} && rm -f -- {quoted_staging}"
+        ))
+        .await?;
+        if !linked.ok() {
+            let occupied = run(format!("[ -e {quoted_path} ] || [ -L {quoted_path} ]")).await?;
+            let _ = run(format!("rm -f -- {quoted_staging}")).await;
+            if occupied.ok() {
+                return Err(SandboxError::new(
+                    ErrorCode::ApplyPatchInvalidPath,
+                    format!("`{path}` already exists"),
+                ));
+            }
+            return Err(failed("write", &linked));
+        }
+        return Ok(());
+    }
+
+    let moved = run(format!("mv -- {quoted_staging} {quoted_path}")).await?;
+    if !moved.ok() {
+        let _ = run(format!("rm -f -- {quoted_staging}")).await;
+        return Err(failed("write", &moved));
+    }
+    Ok(())
+}
+
 /// Compute the workspace fingerprint inside the sandbox and cache it there.
 ///
 /// Mirrors Python's `compute_and_cache_snapshot_fingerprint`. The hashing happens in the sandbox
@@ -1680,13 +1743,10 @@ pub async fn compute_and_cache_snapshot_fingerprint(
     session: &dyn SandboxSession,
     version: Option<&str>,
 ) -> SandboxResult<SnapshotFingerprint> {
-    let helper_path = session
-        .ensure_runtime_helper_installed(&WORKSPACE_FINGERPRINT_HELPER)
-        .await?;
+    let helper_command = session.workspace_fingerprint_helper_command().await?;
     let root = session.workspace_root().to_string();
     let manifest = session.manifest();
-    let mut command = vec![
-        helper_path,
+    let mut arguments = vec![
         root.clone(),
         version.unwrap_or(SNAPSHOT_FINGERPRINT_VERSION).to_string(),
         snapshot_fingerprint_cache_path(session.id()),
@@ -1698,10 +1758,18 @@ pub async fn compute_and_cache_snapshot_fingerprint(
     skipped.extend(session.persist_workspace_skip_paths());
     skipped.sort();
     skipped.dedup();
-    command.extend(skipped);
-    let result = session.exec(ExecRequest::argv(command.clone())).await?;
+    arguments.extend(skipped);
+    let command: Vec<String> = helper_command
+        .into_iter()
+        .chain(arguments.clone())
+        .collect();
+    let result = session.exec(ExecRequest::argv(command)).await?;
     if !result.ok() {
-        return Err(SandboxError::exec_nonzero(&command, &result));
+        // Named by its label rather than the helper command, which may carry the whole script.
+        let label = std::iter::once("compute_workspace_fingerprint".to_string())
+            .chain(arguments)
+            .collect::<Vec<_>>();
+        return Err(SandboxError::exec_nonzero(&label, &result));
     }
     parse_snapshot_fingerprint_record(&result.stdout_text())
 }

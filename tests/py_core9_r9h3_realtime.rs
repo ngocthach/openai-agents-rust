@@ -165,3 +165,60 @@ async fn an_explicit_rejection_message_wins_over_the_run_level_formatter() {
     assert_eq!(tool_end_output(&events), "explicit rejection message");
     assert_eq!(runs.load(Ordering::SeqCst), 0);
 }
+
+fn tool_event_call_ids(events: &[Event]) -> Vec<(&'static str, String)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            RealtimeSessionEvent::ToolStart { call_id, .. } => {
+                Some(("tool_start", call_id.clone()))
+            }
+            RealtimeSessionEvent::ToolEnd { call_id, .. } => Some(("tool_end", call_id.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Python: the `call_id` added to `RealtimeToolStart` and `RealtimeToolEnd`, for an approved
+/// call and for a rejected one, which ends without starting.
+#[tokio::test]
+async fn tool_start_and_end_events_name_their_call() {
+    let model = Arc::new(FakeRealtimeModel::new());
+    let runs = Arc::new(AtomicUsize::new(0));
+    let session = pending_session(&model, Default::default(), runs.clone(), "call_approved").await;
+
+    session
+        .approve_tool_call("call_approved", false)
+        .await
+        .unwrap();
+    let approved = until(&session, |e| {
+        matches!(e, RealtimeSessionEvent::ToolEnd { .. })
+    })
+    .await;
+    model.emit(call("call_rejected"));
+    until(&session, |e| {
+        matches!(e, RealtimeSessionEvent::ToolApprovalRequired { .. })
+    })
+    .await;
+    session
+        .reject_tool_call("call_rejected", false, None)
+        .await
+        .unwrap();
+    let rejected = until(&session, |e| {
+        matches!(e, RealtimeSessionEvent::ToolEnd { .. })
+    })
+    .await;
+
+    assert_eq!(
+        tool_event_call_ids(&approved),
+        [
+            ("tool_start", "call_approved".to_string()),
+            ("tool_end", "call_approved".to_string())
+        ]
+    );
+    assert_eq!(
+        tool_event_call_ids(&rejected),
+        [("tool_end", "call_rejected".to_string())]
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}

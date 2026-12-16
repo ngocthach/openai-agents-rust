@@ -91,6 +91,8 @@ for line in sys.stdin:
         if params.get("name") == "add":
             total = args.get("a", 0) + args.get("b", 0)
             reply(msg_id, {"content": [{"type": "text", "text": str(total)}], "isError": False})
+        elif params.get("name") == "exit":
+            sys.exit(0)  # the server process goes away mid-request
         elif params.get("name") == "fail":
             reply(msg_id, error={"code": -32000, "message": "tool exploded"})
         elif params.get("name") == "notify":

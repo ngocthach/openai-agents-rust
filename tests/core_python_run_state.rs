@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use openai_agents_sdk::items::RunItemKind;
-use openai_agents_sdk::run_state::{ContextRestoreOptions, RunState};
+use openai_agents_sdk::run_state::{CURRENT_SCHEMA_VERSION, ContextRestoreOptions, RunState};
 use openai_agents_sdk::testing::{FakeModel, assistant_message, assistant_message_with_id};
 use openai_agents_sdk::tool::FunctionTool;
 use openai_agents_sdk::{Agent, RunConfig, RunOptions, Runner, handoff};
@@ -258,7 +258,11 @@ async fn python_state_re_serialized_by_rust_keeps_the_python_envelope() {
         let original = fixture(name);
         let state = load(name);
         let wire = state.to_json().unwrap();
-        assert_eq!(wire["$schemaVersion"], json!("1.21"), "{name}");
+        assert_eq!(
+            wire["$schemaVersion"],
+            json!(CURRENT_SCHEMA_VERSION),
+            "{name}"
+        );
         assert_eq!(wire["current_agent"], original["current_agent"], "{name}");
         assert_eq!(wire["current_turn"], original["current_turn"], "{name}");
         assert_eq!(wire["max_turns"], original["max_turns"], "{name}");

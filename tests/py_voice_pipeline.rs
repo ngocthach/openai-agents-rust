@@ -1222,3 +1222,47 @@ async fn single_agent_workflow_forwards_context_on_every_turn() {
     assert_eq!(second, ["second turn done"]);
     assert_eq!(*seen.lock().unwrap(), ["user-123", "user-123"]);
 }
+
+/// `test_voicepipeline_turn_after_silent_output_has_own_lifecycle`: a turn whose output is empty
+/// still ends before the next queued transcript starts its own turn.
+#[tokio::test]
+async fn voicepipeline_turn_after_silent_output_has_own_lifecycle() {
+    trace_processor();
+    let cases: [&[&[&str]]; 2] = [
+        &[&[""], &["Hello there."]],
+        &[&["Hi."], &[""], &["Hello there."]],
+    ];
+    for turns in cases {
+        let tts = Arc::new(ZeroPcmTts::new());
+        let workflow = Arc::new(ControlledWorkflow::with_turns(turns));
+        let transcripts: Vec<String> = (0..turns.len()).map(|i| i.to_string()).collect();
+        let transcripts: Vec<&str> = transcripts.iter().map(String::as_str).collect();
+        let pipeline = VoicePipeline::new(workflow.clone())
+            .with_stt_model(Arc::new(ControlledSTT {
+                session: ControlledSession::new(&transcripts),
+            }))
+            .with_tts_model(tts.clone());
+
+        let mut result = pipeline.run(StreamedAudioInput::new()).await.unwrap();
+        let (labels, _) = tokio::time::timeout(Duration::from_secs(5), extract_events(&mut result))
+            .await
+            .expect("the pipeline finished");
+
+        let mut expected = Vec::new();
+        for turn in turns {
+            expected.push("turn_started");
+            if *turn != [""] {
+                expected.push("audio");
+            }
+            expected.push("turn_ended");
+        }
+        expected.push("session_ended");
+        assert_eq!(labels, expected, "{turns:?}");
+        let spoken: Vec<String> = turns
+            .iter()
+            .filter(|turn| **turn != [""])
+            .map(|turn| turn.concat())
+            .collect();
+        assert_eq!(tts.texts(), spoken, "{turns:?}");
+    }
+}

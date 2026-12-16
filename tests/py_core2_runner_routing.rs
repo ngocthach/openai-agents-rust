@@ -25,7 +25,9 @@ use openai_agents_sdk::run_config::{
 };
 use openai_agents_sdk::testing::{FakeModel, assistant_message, function_call_with_id};
 use openai_agents_sdk::tool::{FunctionTool, HostedMCPTool, Tool};
-use openai_agents_sdk::tool_guardrails::{ToolGuardrailFunctionOutput, ToolInputGuardrail};
+use openai_agents_sdk::tool_guardrails::{
+    ToolGuardrailFunctionOutput, ToolInputGuardrail, ToolOutputGuardrail,
+};
 use openai_agents_sdk::{Agent, AgentsError, InputItem, RunContext, RunState, Runner, handoff};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -161,10 +163,13 @@ async fn persistent_hosted_mcp_approval_does_not_cross_servers() {
         let agent = Arc::new(
             Agent::<()>::new("test")
                 .with_model_instance(model.clone())
-                .with_tool(Tool::HostedMCP(HostedMCPTool::with_server(
-                    "server-a",
-                    "https://server-a.example/mcp",
-                )))
+                .with_tool(Tool::HostedMCP(HostedMCPTool::new(json!({
+                    "type": "mcp",
+                    "server_label": "server-a",
+                    "server_url": "https://server-a.example/mcp",
+                    "authorization": "placeholder-authorization",
+                    "headers": {"X-Test": "placeholder-header"},
+                }))))
                 .with_tool(Tool::HostedMCP(HostedMCPTool::with_server(
                     "server-b",
                     "https://server-b.example/mcp",
@@ -181,7 +186,21 @@ async fn persistent_hosted_mcp_approval_does_not_cross_servers() {
         );
         let mut state = first.to_state();
         state.approve(&first.interruptions[0], true);
-        let restored = RunState::from_json(state.to_json().unwrap()).unwrap();
+        // The saved approval names the server by label only, never by its configuration.
+        let saved = state.to_json().unwrap();
+        let serialized = saved.to_string();
+        for secret in [
+            "placeholder-authorization",
+            "placeholder-header",
+            "https://server-a.example/mcp",
+        ] {
+            assert!(!serialized.contains(secret), "{secret} saved: {serialized}");
+        }
+        assert_eq!(
+            saved["last_processed_response"]["mcp_approval_requests"][0]["mcp_tool"],
+            json!({"name": "hosted_mcp", "server_label": "server-a"})
+        );
+        let restored = RunState::from_json(saved).unwrap();
 
         let resumed = run_mode(&agent, restored, RunOptions::new(()), streamed)
             .await
@@ -887,7 +906,7 @@ async fn a_failing_sibling_tool_still_reaches_the_final_output() {
         outputs[1]["output"]
             .as_str()
             .unwrap()
-            .starts_with("An error occurred while running the tool. Please try again."),
+            .starts_with("An error occurred while running the tool."),
         "{}",
         outputs[1]
     );
@@ -924,7 +943,7 @@ async fn a_single_failing_tool_still_reaches_the_final_output() {
         outputs[0]["output"]
             .as_str()
             .unwrap()
-            .starts_with("An error occurred while running the tool. Please try again.")
+            .starts_with("An error occurred while running the tool.")
     );
 }
 
@@ -1190,50 +1209,132 @@ async fn pre_approval_guardrails_can_reject_before_the_approval() {
     )));
 }
 
-/// Python: `test_pre_approval_tool_input_guardrails_rerun_after_resume`.
+/// Python: `test_approved_tool_guardrail_results_survive_next_turn`: the guardrail results of
+/// an approved call stay on the result and its checkpoint after the turn that follows it.
 #[tokio::test]
-async fn pre_approval_guardrails_rerun_after_a_resume() {
-    let model = setup();
-    model.add_turn(vec![function_call_with_id(
-        "approval_tool",
-        "{}",
-        "call_resume",
-    )]);
-    model.add_turn(vec![assistant_message("done")]);
-    let runs = Arc::new(AtomicUsize::new(0));
-    let executed = Arc::new(AtomicUsize::new(0));
-    let agent = Arc::new(
-        Agent::<()>::new("test")
-            .with_model_instance(model.clone())
-            .with_tool(
-                approval_tool(executed.clone())
-                    .with_input_guardrail(counting_guardrail(runs.clone())),
-            ),
-    );
-    let first = Runner::run_with_options(
-        agent.clone(),
-        "hello",
-        RunOptions::new(()).run_config(pre_approval_config()),
-    )
-    .await
-    .unwrap();
-    assert_eq!(first.interruptions.len(), 1);
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
-    assert_eq!(executed.load(Ordering::SeqCst), 0);
-    assert_eq!(first.tool_input_guardrail_results.len(), 1);
+async fn approved_tool_guardrail_results_survive_the_next_turn() {
+    for streamed in [false, true] {
+        for pre_approval in [false, true] {
+            let case = format!("streamed={streamed} pre_approval={pre_approval}");
+            let model = setup();
+            model.add_turn(vec![function_call_with_id(
+                "approval_tool",
+                "{}",
+                "call_resume",
+            )]);
+            model.add_turn(vec![assistant_message("done")]);
+            let runs = Arc::new(AtomicUsize::new(0));
+            let executed = Arc::new(AtomicUsize::new(0));
+            let counter = runs.clone();
+            let agent = Arc::new(
+                Agent::<()>::new("test")
+                    .with_model_instance(model.clone())
+                    .with_tool(
+                        approval_tool(executed.clone())
+                            .with_input_guardrail(ToolInputGuardrail::new("count", move |_d| {
+                                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                                async move {
+                                    Ok(ToolGuardrailFunctionOutput {
+                                        output_info: json!(n),
+                                        ..ToolGuardrailFunctionOutput::allow()
+                                    })
+                                }
+                            }))
+                            .with_output_guardrail(ToolOutputGuardrail::new(
+                                "record_output",
+                                |d| async move {
+                                    Ok(ToolGuardrailFunctionOutput {
+                                        output_info: json!(d.context.tool_call_id),
+                                        ..ToolGuardrailFunctionOutput::allow()
+                                    })
+                                },
+                            )),
+                    ),
+            );
+            let config = || {
+                let mut c = RunConfig::default();
+                c.tool_execution = ToolExecutionConfig {
+                    pre_approval_tool_input_guardrails: pre_approval,
+                    ..Default::default()
+                };
+                c
+            };
+            let first = run_mode(
+                &agent,
+                "hello",
+                RunOptions::new(()).run_config(config()),
+                streamed,
+            )
+            .await
+            .unwrap();
+            assert_eq!(first.interruptions.len(), 1, "{case}");
+            assert_eq!(
+                runs.load(Ordering::SeqCst),
+                usize::from(pre_approval),
+                "{case}"
+            );
+            assert_eq!(executed.load(Ordering::SeqCst), 0, "{case}");
+            assert_eq!(
+                first.tool_input_guardrail_results.len(),
+                usize::from(pre_approval),
+                "{case}"
+            );
 
-    let mut state = first.to_state();
-    state.approve(&first.interruptions[0], false);
-    let restored = RunState::from_json_str(&state.to_json_string().unwrap()).unwrap();
-    let resumed = Runner::run_with_options(
-        agent,
-        restored,
-        RunOptions::new(()).run_config(pre_approval_config()),
-    )
-    .await
-    .unwrap();
-    assert_eq!(resumed.final_output_text().as_deref(), Some("done"));
-    assert_eq!(runs.load(Ordering::SeqCst), 2);
-    assert_eq!(executed.load(Ordering::SeqCst), 1);
-    assert_eq!(resumed.tool_input_guardrail_results.len(), 1);
+            let mut state = first.to_state();
+            state.approve(&first.interruptions[0], false);
+            let restored = RunState::from_json_str(&state.to_json_string().unwrap()).unwrap();
+            let resumed = run_mode(
+                &agent,
+                restored,
+                RunOptions::new(()).run_config(config()),
+                streamed,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                resumed.final_output_text().as_deref(),
+                Some("done"),
+                "{case}"
+            );
+            let expected_inputs = if pre_approval { vec![1, 2] } else { vec![1] };
+            assert_eq!(runs.load(Ordering::SeqCst), expected_inputs.len(), "{case}");
+            assert_eq!(executed.load(Ordering::SeqCst), 1, "{case}");
+            assert_eq!(
+                resumed
+                    .tool_input_guardrail_results
+                    .iter()
+                    .map(|r| r.output.output_info.clone())
+                    .collect::<Vec<_>>(),
+                expected_inputs.iter().map(|n| json!(n)).collect::<Vec<_>>(),
+                "{case}"
+            );
+            assert_eq!(
+                resumed
+                    .tool_output_guardrail_results
+                    .iter()
+                    .map(|r| r.output.output_info.clone())
+                    .collect::<Vec<_>>(),
+                vec![json!("call_resume")],
+                "{case}"
+            );
+            let checkpoint = resumed.to_state().to_json().unwrap();
+            let wire = |key: &str| -> Vec<Value> {
+                checkpoint[key]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r["output"]["outputInfo"].clone())
+                    .collect()
+            };
+            assert_eq!(
+                wire("tool_input_guardrail_results"),
+                expected_inputs.iter().map(|n| json!(n)).collect::<Vec<_>>(),
+                "{case}"
+            );
+            assert_eq!(
+                wire("tool_output_guardrail_results"),
+                vec![json!("call_resume")]
+            );
+        }
+    }
 }

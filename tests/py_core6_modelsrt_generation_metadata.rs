@@ -160,9 +160,16 @@ async fn generation_metadata_respects_sensitive_capture() {
                 set_tracing_disabled(false);
                 set_trace_processors(vec![recorder.clone() as Arc<dyn TracingProcessor>]);
 
+                // The offered tools reach the generation span only with sensitive data.
+                let lookup = openai_agents_sdk::tool::FunctionTool::new(
+                    "lookup",
+                    "Look up a record",
+                    |_c, _a: Value| async { Ok("found".to_string()) },
+                );
                 let agent = Agent::<()>::new("test")
                     .with_model_instance(model)
-                    .with_model_settings(settings.clone());
+                    .with_model_settings(settings.clone())
+                    .with_tool(lookup);
                 let config = RunConfig {
                     trace_include_sensitive_data: include_data,
                     trace_metadata: Some(trace_metadata.clone()),
@@ -213,6 +220,13 @@ async fn generation_metadata_respects_sensitive_capture() {
                     .pointer("/span_data/model_config")
                     .unwrap_or_else(|| panic!("{case}: no model_config in {}", generations[0]));
                 assert_eq!(config_data["temperature"], json!(0.25), "{case}");
+                let offered = generations[0].pointer("/span_data/tools");
+                if include_data {
+                    assert_eq!(offered, requests[0].get("tools"), "{case}");
+                    assert_eq!(offered.unwrap()[0]["function"]["name"], "lookup", "{case}");
+                } else {
+                    assert!(offered.is_none(), "{case}: {}", generations[0]);
+                }
                 if include_data {
                     assert_eq!(
                         config_data["metadata"],

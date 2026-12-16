@@ -2004,6 +2004,9 @@ impl SandboxSession for ModalSandboxSession {
                 return self.mount_snapshot_directory(&image_id).await;
             }
             self.validate_tar_archive(archive)?;
+            // Restored files never regain setuid or setgid in the backend.
+            let prepared = crate::sandbox::archive::prepare_tar_bytes_for_hydration(archive)?;
+            let archive: &[u8] = &prepared;
             let root = self.manifest.root().to_string();
             // The archive is staged through the helper's own chunked stdin writer: a base64 command
             // argument would exceed the kernel's per-argument limit for any real workspace.

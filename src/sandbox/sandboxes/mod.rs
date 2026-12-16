@@ -5,6 +5,7 @@
 //! (`agents.extensions.sandbox.*`) are not ported.
 
 pub mod docker;
+mod docker_listing;
 #[cfg(all(feature = "docker-removal", unix))]
 pub mod docker_removal;
 #[cfg(all(feature = "docker-removal", unix))]

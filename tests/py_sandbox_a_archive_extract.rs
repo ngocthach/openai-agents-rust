@@ -376,6 +376,49 @@ async fn extract_rejects_member_count_over_limit() {
     }
 }
 
+/// `test_extract_zip_member_limit_bounds_directory_indexing`: the member limit holds while the
+/// directory is read, before the zip reader indexes it. Here the directory turns unreadable only
+/// past the limit, so the reader on its own would report a broken archive; the limit is what
+/// refuses it.
+#[tokio::test]
+async fn the_zip_member_limit_applies_while_the_directory_is_read() {
+    let mut archive = zip_bytes(&[("one.txt", b"1"), ("two.txt", b"2"), ("three.txt", b"3")]);
+    let third_record = archive
+        .windows(4)
+        .enumerate()
+        .filter(|(_, bytes)| *bytes == b"PK\x01\x02")
+        .nth(2)
+        .map(|(at, _)| at)
+        .expect("three directory records");
+    archive[third_record..third_record + 4].copy_from_slice(b"XXXX");
+    let (_client, session) = session().await;
+
+    let error = session
+        .extract_with_limits(
+            "bundle.zip",
+            &archive,
+            None,
+            Some(SandboxArchiveLimits {
+                max_input_bytes: None,
+                max_extracted_bytes: None,
+                max_members: Some(1),
+            }),
+        )
+        .await
+        .expect_err("over the member limit");
+
+    assert_eq!(
+        error.context.get("reason").map(String::as_str),
+        Some("archive member count exceeds limit")
+    );
+    assert_eq!(
+        error.context.get("member").map(String::as_str),
+        Some("two.txt")
+    );
+    assert!(!root_of(&session).join("one.txt").exists());
+    session.shutdown().await.expect("shutdown");
+}
+
 #[tokio::test]
 async fn extract_archive_limits_none_disables_only_selected_limits() {
     let (_client, session) = session().await;

@@ -57,8 +57,28 @@ pub fn format_response_error_event(event_type: &str, event: &Value) -> String {
 }
 
 /// The error raised for a `response.failed` / `response.incomplete` stream event.
+///
+/// Usage the failed response reports stays on the error, so the run still counts it.
 pub fn response_terminal_failure_error(event_type: &str, response: Option<&Value>) -> AgentsError {
-    AgentsError::model_behavior(format_response_terminal_failure(event_type, response))
+    let error = AgentsError::model_behavior(format_response_terminal_failure(event_type, response));
+    match response
+        .and_then(|r| r.get("usage"))
+        .filter(|u| u.is_object())
+    {
+        Some(usage) => error.with_terminal_usage(crate::usage::Usage::from_responses_usage(usage)),
+        None => error,
+    }
+}
+
+/// Whether `error` reports a `response.failed` / `response.incomplete` response (rather than an
+/// `error` event or another failure).
+pub(crate) fn is_failed_response_error(error: &AgentsError) -> bool {
+    matches!(error, AgentsError::ModelBehaviorError { message, .. }
+    if ["response.failed", "response.incomplete"].iter().any(|ty| {
+        message
+            .strip_prefix(TERMINAL_PREFIX)
+            .is_some_and(|rest| rest.strip_prefix(ty).is_some_and(|r| r.starts_with('`')))
+    }))
 }
 
 /// The error raised for an `error` / `response.error` stream event.

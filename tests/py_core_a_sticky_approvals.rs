@@ -99,7 +99,7 @@ fn a_decision_recorded_under_the_bare_name_still_applies_to_both() {
     legacy.0.insert(
         "patcher\u{1}apply_patch".to_string(),
         ApprovalRecord {
-            approved_always: true,
+            default_decision: Some(true),
             ..Default::default()
         },
     );

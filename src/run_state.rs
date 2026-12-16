@@ -26,7 +26,12 @@ pub use wire::{SCHEMA_VERSION_SUMMARIES, SUPPORTED_SCHEMA_VERSIONS, ToolUseTrack
 
 /// Current serialization schema version. Matches the Python SDK's `agents.run_state`
 /// schema, so snapshots are interoperable between the two SDKs.
-pub const CURRENT_SCHEMA_VERSION: &str = "1.21";
+pub const CURRENT_SCHEMA_VERSION: &str = "1.26";
+
+/// The schema a snapshot is written with instead of [`CURRENT_SCHEMA_VERSION`] when an agent
+/// of the run uses a local MCP approval policy (`MCPConfig::tool_needs_approval`). Mirrors
+/// Python's `MCP_APPROVAL_SCHEMA_VERSION`.
+pub const MCP_APPROVAL_SCHEMA_VERSION: &str = "1.27";
 
 /// The flat schema this crate wrote before it adopted the Python envelope.
 /// [`RunState::from_json`] still reads it.
@@ -175,6 +180,17 @@ pub struct RunState {
     /// Python-written snapshot can carry it.
     #[serde(default)]
     pub terminal_unrecoverable: bool,
+    /// The run was started with [`RunConfig::run_handoff_input_guardrails`], so it must be
+    /// resumed with that option too. Mirrors `RunState._requires_handoff_input_guardrails`.
+    ///
+    /// [`RunConfig::run_handoff_input_guardrails`]: crate::run_config::RunConfig::run_handoff_input_guardrails
+    #[serde(default)]
+    pub requires_handoff_input_guardrails: bool,
+    /// Identity keys of the agents whose local MCP approval policy this run uses. A snapshot
+    /// listing any is written as [`MCP_APPROVAL_SCHEMA_VERSION`], and resuming it requires
+    /// each of them to have a policy still. Mirrors the `mcp_approval_agents` envelope key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_approval_agents: Vec<String>,
     /// The session write an interruption withheld while an output guardrail could still reject
     /// the turn. Mirrors `RunState._pending_session_write`: a record naming the owning session,
     /// the withheld items and the response boundary. The items it names are also the unsaved
@@ -191,6 +207,11 @@ pub struct RunState {
     /// it was given for, so a replay with mutated arguments is rejected rather than reused.
     #[serde(default)]
     pub tool_invocations: BTreeMap<String, ToolInvocationRecord>,
+    /// The live approvals of protected local MCP calls (see
+    /// [`ProcessedResponseSnapshot::mcp_approval_digests`]), by call id. Held in memory only:
+    /// never serialized, so a restored state asks for them again.
+    #[serde(skip)]
+    pub mcp_live_grants: BTreeSet<String>,
     /// The capability each pending function-tool approval was raised for, keyed by call id. A
     /// decision taken with [`approve`](Self::approve) or [`reject`](Self::reject) on such a call
     /// is bound to it, so it authorizes only that tool. Rust-only: it travels under the
@@ -398,6 +419,24 @@ pub struct ToolInvocationRecord {
     pub completed: bool,
 }
 
+/// A pending approval raised inside a parked agent-tool run, with the run that owns its ledger
+/// record and the call id of the outermost agent-tool call that encloses it.
+struct NestedApprovalOwner {
+    enclosing_call_id: String,
+    state: std::rc::Rc<RunState>,
+    item: ToolApprovalItem,
+}
+
+/// Whether two approval items name the same pending call: equal, or the same agent's call with
+/// the same canonical invocation identity.
+fn same_pending_approval(left: &ToolApprovalItem, right: &ToolApprovalItem) -> bool {
+    left == right
+        || (left.agent == right.agent
+            && crate::run_context::approval_binding(left).is_some_and(|binding| {
+                crate::run_context::approval_binding(right).as_ref() == Some(&binding)
+            }))
+}
+
 /// The classified tool activity of the interrupted turn, in the shape Python's
 /// `_serialize_processed_response` writes. The Python runner needs it to continue an
 /// interrupted turn; Rust rebuilds execution from `model_responses.last()` and keeps this so
@@ -430,6 +469,12 @@ pub struct ProcessedResponseSnapshot {
     /// name, raw tool name, index in the agent's server list)`. An approval is only honoured
     /// on the recipient it was granted for.
     pub mcp_tool_bindings: BTreeMap<String, (String, String, Option<usize>)>,
+    /// For a call of a local MCP tool bound to an agent's `tool_needs_approval` policy, keyed
+    /// by call id: the digest of the tool definition the policy saw. Written as the fourth
+    /// element of the call's `mcp_tool_bindings` entry (schema 1.27). Such a call is approved
+    /// only live, per call.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp_approval_digests: BTreeMap<String, String>,
     /// Index into `RunState::tool_output_guardrail_results` where the results of this
     /// response's still-pending tool calls start. Mirrors
     /// `ProcessedResponse.tool_output_guardrail_result_start` (schema 1.20); `None` when the
@@ -560,6 +605,13 @@ impl RunState {
     /// Approve a pending tool call. `always_approve` also approves future calls to the same
     /// tool by the same agent.
     pub fn approve(&mut self, item: &ToolApprovalItem, always_approve: bool) {
+        if let Some(decided) = self.decide_protected(item, always_approve, true) {
+            if decided.is_ok() {
+                self.restored_unbound_approval_call_ids
+                    .remove(item.call_id());
+            }
+            return;
+        }
         let _ = self.approvals.try_decide_registered(
             item,
             always_approve,
@@ -579,6 +631,9 @@ impl RunState {
         always_reject: bool,
         rejection_message: Option<String>,
     ) {
+        if self.decide_protected(item, always_reject, false).is_some() {
+            return;
+        }
         let _ = self.approvals.try_decide_registered(
             item,
             always_reject,
@@ -589,6 +644,123 @@ impl RunState {
         self.bind_decision(item);
         self.restored_unbound_approval_call_ids
             .remove(item.call_id());
+    }
+
+    /// The current run's call id when a pending approval cannot run again, or `None`.
+    ///
+    /// Mirrors Python's `RunState.get_blocked_tool_approval_call_id`. A blocked approval's
+    /// invocation is marked as started in the [`tool_invocations`](Self::tool_invocations)
+    /// ledger but its output was never committed, as a run interrupted mid-tool leaves it. The
+    /// marker can precede hooks and input guardrails, so it does not prove that the tool body
+    /// ran, that an external operation succeeded, or that nothing happened: check the external
+    /// outcome before retrying or starting a new run.
+    ///
+    /// For an approval raised inside an `Agent::as_tool` run, at any depth, this returns the call
+    /// id of the agent-tool call in *this* state that encloses it; for a local approval, its own
+    /// call id. `None` does not promise that approving or rejecting will finish the run.
+    ///
+    /// This only reads the state. It fails with a user error when `item` is not a current
+    /// pending approval (pass one from [`get_interruptions`](Self::get_interruptions)) or when
+    /// its owner or ledger record cannot be identified uniquely.
+    pub fn get_blocked_tool_approval_call_id(
+        &self,
+        item: &ToolApprovalItem,
+    ) -> Result<Option<String>> {
+        const AMBIGUOUS: &str = "Cannot apply approval because multiple current pending approvals contain the same tool invocation identity, or because it belongs to both the current run and a nested agent-tool run. Use unique call IDs.";
+        let current: Vec<&ToolApprovalItem> = self
+            .interruptions
+            .iter()
+            .filter(|candidate| same_pending_approval(candidate, item))
+            .collect();
+        let current = match current.as_slice() {
+            [] => {
+                return Err(AgentsError::user(
+                    "Cannot inspect tool: the item is not a current pending approval",
+                ));
+            }
+            [only] => *only,
+            _ => return Err(AgentsError::user(AMBIGUOUS)),
+        };
+        let mut owners: Vec<NestedApprovalOwner> = self
+            .nested_approval_owners()?
+            .into_iter()
+            .filter(|owner| same_pending_approval(&owner.item, current))
+            .collect();
+        if owners.len() > 1 {
+            return Err(AgentsError::user(AMBIGUOUS));
+        }
+        let owner = owners.pop();
+        let (state, leaf) = match &owner {
+            Some(owner) => (owner.state.as_ref(), &owner.item),
+            None => (self, current),
+        };
+        let (call_id, expected) = crate::run_context::approval_binding(leaf).ok_or_else(|| {
+            AgentsError::user(
+                "Cannot inspect tool: the pending approval has no invocation identity",
+            )
+        })?;
+        let Some(record) = state.tool_invocations.get(&call_id) else {
+            return Ok(None);
+        };
+        if (
+            &record.invocation_type,
+            &record.approval_scope,
+            &record.fingerprint,
+        ) != (
+            &expected.invocation_type,
+            &expected.approval_scope,
+            &expected.fingerprint,
+        ) {
+            return Err(AgentsError::user(
+                "Cannot inspect tool: the pending approval invocation is ambiguous",
+            ));
+        }
+        if !record.executed || record.completed {
+            return Ok(None);
+        }
+        Ok(Some(owner.map_or(call_id, |owner| owner.enclosing_call_id)))
+    }
+
+    /// Every pending approval of a parked agent-tool run in this state, resolved to the deepest
+    /// run that raised it. Each nested state is parsed once, however deep the nesting.
+    ///
+    /// The run context keeps every level's parked state in one map, so a state carries its
+    /// descendants' states too; only those parked under this run's own function calls are its
+    /// children, as Python reads them from `_last_processed_response.functions`.
+    fn nested_approval_owners(&self) -> Result<Vec<NestedApprovalOwner>> {
+        let Some(processed) = &self.last_processed_response else {
+            return Ok(Vec::new());
+        };
+        let own_calls: BTreeSet<&str> = processed
+            .functions
+            .iter()
+            .filter_map(|run| run.tool_call.get("call_id").and_then(Value::as_str))
+            .collect();
+        let mut owners = Vec::new();
+        for (enclosing_call_id, value) in &self.nested_agent_tool_states {
+            if !own_calls.contains(enclosing_call_id.as_str()) {
+                continue;
+            }
+            let nested = RunState::from_json(value.clone()).map_err(|_| {
+                AgentsError::user("Cannot inspect tool: the nested pending state is unavailable")
+            })?;
+            if nested.interruptions.is_empty() {
+                continue;
+            }
+            let nested = std::rc::Rc::new(nested);
+            let deeper = nested.nested_approval_owners()?;
+            for candidate in &nested.interruptions {
+                let leaf = deeper
+                    .iter()
+                    .find(|owner| same_pending_approval(&owner.item, candidate));
+                owners.push(NestedApprovalOwner {
+                    enclosing_call_id: enclosing_call_id.clone(),
+                    state: leaf.map_or_else(|| nested.clone(), |owner| owner.state.clone()),
+                    item: leaf.map_or_else(|| candidate.clone(), |owner| owner.item.clone()),
+                });
+            }
+        }
+        Ok(owners)
     }
 
     /// Bind a decision to the exact function call it was made for, as Python's
@@ -633,6 +805,12 @@ impl RunState {
     pub fn try_approve(&mut self, item: &ToolApprovalItem, always_approve: bool) -> Result<()> {
         check_function_decision(item, always_approve)?;
         self.check_unambiguous_pending(item)?;
+        if let Some(decided) = self.decide_protected(item, always_approve, true) {
+            decided?;
+            self.restored_unbound_approval_call_ids
+                .remove(item.call_id());
+            return Ok(());
+        }
         self.approvals.try_decide_registered(
             item,
             always_approve,
@@ -644,6 +822,50 @@ impl RunState {
             .remove(item.call_id());
         self.forget_restored_function_decision(item);
         Ok(())
+    }
+
+    /// Whether `item` is a pending call of a local MCP tool bound to an agent's approval policy,
+    /// in this run or in an agent tool's run nested in it.
+    fn is_protected_mcp_call(&self, item: &ToolApprovalItem) -> Result<bool> {
+        let binds = |state: &Self| {
+            state
+                .last_processed_response
+                .as_ref()
+                .is_some_and(|p| p.mcp_approval_digests.contains_key(item.call_id()))
+        };
+        Ok(binds(self)
+            || self
+                .nested_approval_owners()?
+                .iter()
+                .any(|owner| same_pending_approval(&owner.item, item) && binds(&owner.state)))
+    }
+
+    /// Record a decision on a protected call, or `None` when `item` is not one (or the decision
+    /// is a rejection, recorded as usual once any live approval is dropped). An approval is
+    /// held in memory only, and a persistent decision is refused. Port of
+    /// `_apply_approval_decision`'s local MCP rules.
+    fn decide_protected(
+        &mut self,
+        item: &ToolApprovalItem,
+        always: bool,
+        approve: bool,
+    ) -> Option<Result<()>> {
+        match self.is_protected_mcp_call(item) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(error) => return Some(Err(error)),
+        }
+        if always {
+            return Some(Err(AgentsError::user(
+                crate::run_context::MCP_PER_CALL_DECISION,
+            )));
+        }
+        if approve {
+            self.mcp_live_grants.insert(item.call_id().to_string());
+            return Some(Ok(()));
+        }
+        self.mcp_live_grants.remove(item.call_id());
+        None
     }
 
     /// A fresh decision on `item` replaces what the snapshot said about its owner and tool.
@@ -698,6 +920,9 @@ impl RunState {
     ) -> Result<()> {
         check_function_decision(item, always_reject)?;
         self.check_unambiguous_pending(item)?;
+        if let Some(decided) = self.decide_protected(item, always_reject, false) {
+            return decided;
+        }
         self.approvals.try_decide_registered(
             item,
             always_reject,

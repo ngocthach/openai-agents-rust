@@ -11,6 +11,9 @@
 //! resume fails with "unique call ID". The expected outcomes were confirmed by running the
 //! same scenarios through the Python SDK's `Runner`.
 
+mod legacy_approval_snapshot;
+use legacy_approval_snapshot::encode_legacy_approval_defaults;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -141,6 +144,7 @@ fn to_legacy_approvals(wire: &mut Value, version: &str) {
         let key = entry["tool_key"].as_str().unwrap().to_string();
         wire["context"]["approvals"][key] = entry["decision"].clone();
     }
+    encode_legacy_approval_defaults(wire);
     wire["$schemaVersion"] = json!(version);
 }
 

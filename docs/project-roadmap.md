@@ -1,6 +1,6 @@
 # Project roadmap
 
-Last updated: 2026-11-03.
+Last updated: 2026-12-17.
 
 ## 0.1.0 (released)
 
@@ -27,6 +27,17 @@ Last updated: 2026-11-03.
 - Sessions: advanced SQLite, OpenAI Responses compaction, encrypted, Redis, MongoDB, sqlx, Dapr
 - MCP legacy HTTP+SSE transport
 - Extensions: tool output trimmer, Codex tool, hosted multi-agent (experimental)
+
+## Next (unreleased): Python 0.27 sync
+
+- All 187 upstream SDK commits from 0.24.0 to main `3a97a1294` accounted for: 105 ported, 32
+  already present, 3 superseded, 47 n/a (plus one dependency bump that changed output, ported) with a reason (ledger in `plans/261216-0743-sync-python-upstream-0-27/plan.md`)
+- MCP: per-agent approval policies for local MCP tools bound to the listed definition (RunState
+  schema 1.27), expired Streamable HTTP session renewal
+- A2A: typed A2A 1.0 JSON-RPC client (feature `a2a`)
+- Runner: handoff input guardrails, persistent approval defaults (schema 1.26), GPT-5-or-newer
+  model defaults
+- Open: the gaps listed under "Known gaps" in the changelog's unreleased section
 
 ## 0.24.3 and 0.24.4 (released)
 
@@ -113,6 +124,7 @@ Last updated: 2026-11-03.
 | `FunctionTool` | `output_type` is `with_output_type::<T>()` (schema derived with `schemars`) |
 | Modal selectors | Live `modal.Image`/`modal.Sandbox` objects are replaced by id/tag selectors |
 | Docker sandbox | Uses the Docker CLI; no raw-socket exec transport or PTY `preexec_fn` signal reset |
+| A2A client | Hand-typed A2A 1.0 JSON over `reqwest` (no protobuf); takes `ClientBuilder`s and forces no redirects or retries |
 | WebSocket logging | The dependency's DEBUG logs cannot be filtered by a library; wrap your logger in `WebSocketDebugFilter` |
 
 Module-level divergences are listed in `plans/reports/*-report.md`.

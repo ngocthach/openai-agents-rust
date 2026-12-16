@@ -14,7 +14,8 @@ use crate::run_context::RunContext;
 use crate::stream_events::{RunItemStreamEventName, StreamEvent};
 
 /// Run a read-eval-print loop: read a line from stdin, run the agent, print the answer.
-/// Type `exit` or `quit` (or send EOF) to stop. Conversation history is kept between turns.
+/// Type `exit` or `quit` (or send EOF) at either prompt to stop. Conversation history is kept
+/// between turns. When a tool needs approval, answer `y` or `yes` to approve that call.
 pub async fn run_demo_loop<C: Default + Send + Sync + 'static>(
     agent: Arc<Agent<C>>,
     stream: bool,
@@ -63,64 +64,187 @@ where
     let mut history: Vec<InputItem> = Vec::new();
     let mut lines = input.lines();
     loop {
-        write!(output, " > ").ok();
-        output.flush().ok();
-        let Some(line) = lines.next_line().await? else {
+        let Some(line) = read_input(&mut lines, &mut output, " > ").await? else {
             break;
         };
-        let line = line.trim().to_string();
-        if line.is_empty() {
+        if line.trim().is_empty() {
             continue;
         }
-        if matches!(line.to_lowercase().as_str(), "exit" | "quit") {
-            break;
-        }
-        history.push(InputItem::user(line));
-        let input = RunInput::Items(history.clone());
-        if stream {
-            let mut result = Runner::run_streamed_with_options(current.clone(), input, options());
-            {
-                let mut events = std::pin::pin!(result.stream_events());
-                while let Some(ev) = events.next().await {
-                    match ev? {
-                        ev @ StreamEvent::RawResponse(_) => {
-                            if let Some(d) = ev.text_delta() {
-                                write!(output, "{d}").ok();
-                                output.flush().ok();
-                            }
-                        }
-                        StreamEvent::RunItem { name, item } => match name {
-                            RunItemStreamEventName::ToolCalled => {
-                                writeln!(output, "\n[tool called]").ok();
-                            }
-                            RunItemStreamEventName::ToolOutput => {
-                                // Python prints the output itself, not its JSON encoding.
-                                let text = match item.tool_output() {
-                                    Some(serde_json::Value::String(s)) => s.clone(),
-                                    Some(other) => other.to_string(),
-                                    None => String::new(),
-                                };
-                                writeln!(output, "\n[tool output: {text}]").ok();
-                            }
-                            _ => {}
-                        },
-                        StreamEvent::AgentUpdated { new_agent } => {
-                            writeln!(output, "\n[Agent updated: {}]", new_agent.name).ok();
-                        }
-                    }
+        history.push(InputItem::user(line.trim()));
+        let mut run_input = RunInput::Items(history.clone());
+        // A turn may pause on tool approvals; ask about each and resume until it finishes.
+        let result = loop {
+            let result = if stream {
+                let mut streaming =
+                    Runner::run_streamed_with_options(current.clone(), run_input, options());
+                print_stream(&mut streaming, &mut output).await?;
+                match streaming.into_result() {
+                    Some(r) => r,
+                    None => break None,
+                }
+            } else {
+                let r = Runner::run_with_options(current.clone(), run_input, options()).await?;
+                if let Some(text) = r.final_output_text() {
+                    writeln!(output, "{}", display_text(&text)).ok();
+                }
+                r
+            };
+            if result.interruptions.is_empty() {
+                break Some(result);
+            }
+            let mut state = result.to_state();
+            for item in &result.interruptions {
+                writeln!(
+                    output,
+                    "{}",
+                    display_text(&format!(
+                        "\n'{}' requested '{}': {}",
+                        item.agent,
+                        item.name(),
+                        approval_details(item)
+                    ))
+                )
+                .ok();
+                let Some(answer) =
+                    read_input(&mut lines, &mut output, "Approve this tool call? [y/N] ").await?
+                else {
+                    return Ok(());
+                };
+                if matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+                    state.approve(item, false);
+                } else {
+                    state.reject(item, false, None);
                 }
             }
-            writeln!(output).ok();
-            if let Some(r) = result.into_result() {
-                history = r.to_input_list();
-                current = r.last_agent.clone();
-            }
-        } else {
-            let r = Runner::run_with_options(current.clone(), input, options()).await?;
-            writeln!(output, "{}", r.final_output_text().unwrap_or_default()).ok();
+            run_input = RunInput::State(Box::new(state));
+        };
+        if let Some(r) = result {
             history = r.to_input_list();
             current = r.last_agent.clone();
         }
     }
     Ok(())
+}
+
+/// Prompt and read one line. `None` at end of input or when the user types `exit` or `quit`.
+async fn read_input<R, W>(
+    lines: &mut tokio::io::Lines<R>,
+    output: &mut W,
+    prompt: &str,
+) -> Result<Option<String>>
+where
+    R: AsyncBufRead + Unpin,
+    W: Write,
+{
+    write!(output, "{prompt}").ok();
+    output.flush().ok();
+    let Some(line) = lines.next_line().await? else {
+        writeln!(output).ok();
+        return Ok(None);
+    };
+    if matches!(line.trim().to_lowercase().as_str(), "exit" | "quit") {
+        return Ok(None);
+    }
+    Ok(Some(line))
+}
+
+async fn print_stream<C, W>(
+    result: &mut crate::result::RunResultStreaming<C>,
+    output: &mut W,
+) -> Result<()>
+where
+    C: Send + Sync + 'static,
+    W: Write,
+{
+    let mut events = std::pin::pin!(result.stream_events());
+    while let Some(ev) = events.next().await {
+        match ev? {
+            ev @ StreamEvent::RawResponse(_) => {
+                if let Some(d) = ev.text_delta() {
+                    write!(output, "{}", display_text(d)).ok();
+                    output.flush().ok();
+                }
+            }
+            StreamEvent::RunItem { name, item } => match name {
+                RunItemStreamEventName::ToolCalled => {
+                    writeln!(output, "\n[tool called]").ok();
+                }
+                RunItemStreamEventName::ToolOutput => {
+                    // Python prints the output itself, not its JSON encoding.
+                    let text = match item.tool_output() {
+                        Some(serde_json::Value::String(s)) => s.clone(),
+                        Some(other) => other.to_string(),
+                        None => String::new(),
+                    };
+                    writeln!(output, "\n[tool output: {}]", display_text(&text)).ok();
+                }
+                _ => {}
+            },
+            StreamEvent::AgentUpdated { new_agent } => {
+                writeln!(
+                    output,
+                    "\n[Agent updated: {}]",
+                    display_text(&new_agent.name)
+                )
+                .ok();
+            }
+        }
+    }
+    writeln!(output).ok();
+    Ok(())
+}
+
+/// What the approval prompt shows about a pending call, as Python's dict repr.
+fn approval_details(item: &crate::items::ToolApprovalItem) -> String {
+    let repr = |v: &serde_json::Value| match v {
+        serde_json::Value::String(s) => format!("'{s}'"),
+        other => other.to_string(),
+    };
+    let mut details: Vec<String> = [
+        "server_label",
+        "action",
+        "environment",
+        "operation",
+        "operations",
+    ]
+    .iter()
+    .filter_map(|key| {
+        let v = item.raw_item.extra.get(*key).filter(|v| !v.is_null())?;
+        Some(format!("'{key}': {}", repr(v)))
+    })
+    .collect();
+    if let Some(namespace) = item.tool_namespace() {
+        details.push(format!("'namespace': '{namespace}'"));
+    }
+    details.push(format!("'arguments': '{}'", item.arguments()));
+    format!("{{{}}}", details.join(", "))
+}
+
+/// Render terminal control characters visibly (`\x1b`), leaving tabs and newlines, so model or
+/// tool text cannot drive the terminal.
+pub(crate) fn display_text(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            let code = c as u32;
+            if (code < 32 && c != '\t' && c != '\n') || (127..=159).contains(&code) {
+                format!("\\x{code:02x}")
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::display_text;
+
+    #[test]
+    fn control_characters_are_shown_as_text() {
+        assert_eq!(
+            display_text("a\u{1b}[2Jb\tc\nd\u{7f}\u{9b}"),
+            "a\\x1b[2Jb\tc\nd\\x7f\\x9b"
+        );
+    }
 }

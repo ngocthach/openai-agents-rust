@@ -18,7 +18,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-const DEFAULT_FAILURE: &str = "An error occurred while running the tool. Please try again.";
+const DEFAULT_FAILURE: &str = "An error occurred while running the tool.";
 
 #[derive(Deserialize, JsonSchema)]
 struct NoArgs {}

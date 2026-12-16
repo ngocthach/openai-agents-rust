@@ -50,6 +50,7 @@ fn advice_for(error: &AgentsError) -> Option<openai_agents_sdk::retry::ModelRetr
         stream: false,
         previous_response_id: None,
         conversation_id: None,
+        has_hosted_mcp: false,
     })
 }
 

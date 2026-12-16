@@ -153,9 +153,9 @@ async fn a_limited_in_memory_store_compacts_only_the_visible_suffix() {
     }
 }
 
-// test_replacement_uses_timestamp_order_not_id_order[memory]
+// test_replacement_includes_backdated_append_in_visible_suffix[memory]
 #[tokio::test]
-async fn in_memory_replacement_follows_timestamp_order_not_id_order() {
+async fn in_memory_replacement_includes_backdated_append_in_visible_suffix() {
     let pool = memory_pool().await;
     let backend = memory_backend(&pool, "bounded", Some(20)).await;
     backend
@@ -179,7 +179,9 @@ async fn in_memory_replacement_follows_timestamp_order_not_id_order() {
 
     let stored = backend.get_items(Some(100)).await.unwrap();
     assert_eq!(stored.len(), 2);
-    assert_eq!(stored[0], hidden);
+    // Rows keep append order, so the backdated append is the newest item and the oldest
+    // visible row survives the replacement.
+    assert_eq!(stored[0], user("visible 0"));
     assert_eq!(stored[1].as_value()["type"], json!("compaction"));
 }
 

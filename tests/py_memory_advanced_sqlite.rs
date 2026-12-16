@@ -827,28 +827,36 @@ async fn deleting_the_current_branch_requires_force_and_returns_to_main() {
 
 #[tokio::test]
 async fn a_failed_force_delete_keeps_the_current_branch() {
-    let session = new_session("failed_force_delete");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("failed_force_delete.db");
+    let session = AdvancedSqliteSession::open("failed_force_delete", &path).unwrap();
     let main_items = vec![user("Main question"), assistant("Main answer")];
     let branch_items = vec![user("Branch question")];
     session.add_items(main_items.clone()).await.unwrap();
 
-    // Branching from turn 1 copies nothing, so the branch has no rows yet.
+    // Branching from turn 1 copies nothing, so the branch has no history yet.
     let branch_id = session
         .create_branch_from_turn(1, Some("alternative_path"))
         .await
         .unwrap();
     assert_eq!(session.current_branch(), branch_id);
 
+    // Make the deletion itself fail once the branch was found.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_branch_delete BEFORE UPDATE OF is_empty ON branch_reservations
+         WHEN NEW.is_empty = 0 BEGIN SELECT RAISE(ABORT, 'failed'); END;",
+    )
+    .unwrap();
     let err = session
         .delete_branch(&branch_id, true)
         .await
         .unwrap_err()
         .to_string();
-    assert!(
-        err.contains("Branch 'alternative_path' does not exist"),
-        "{err}"
-    );
+    assert!(err.contains("failed"), "{err}");
     assert_eq!(session.current_branch(), branch_id);
+    conn.execute_batch("DROP TRIGGER fail_branch_delete")
+        .unwrap();
 
     session.add_items(branch_items.clone()).await.unwrap();
     assert_eq!(session.get_items(None).await.unwrap(), branch_items);

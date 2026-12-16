@@ -207,6 +207,7 @@ fn parse_json_operation(operation: &Value) -> Result<ApplyPatchOperation> {
         path,
         diff,
         move_to,
+        call_id: None,
     })
 }
 
@@ -296,6 +297,7 @@ fn parse_add_file(lines: &[&str], mut index: usize) -> Result<(ApplyPatchOperati
             path,
             diff: Some(join_diff(&diff_lines)),
             move_to: None,
+            call_id: None,
         },
         index,
     ))
@@ -315,6 +317,7 @@ fn parse_delete_file(lines: &[&str], mut index: usize) -> Result<(ApplyPatchOper
             path,
             diff: None,
             move_to: None,
+            call_id: None,
         },
         index,
     ))
@@ -344,6 +347,7 @@ fn parse_update_file(lines: &[&str], mut index: usize) -> Result<(ApplyPatchOper
             path,
             diff: Some(join_diff(&diff_lines)),
             move_to,
+            call_id: None,
         },
         index,
     ))
@@ -436,7 +440,7 @@ impl<C: Send + Sync + 'static> SandboxApplyPatchTool<C> {
 
     /// Run the operations of one call. Every path is validated before the first is applied.
     pub async fn apply(&self, raw_input: &str) -> Result<String> {
-        apply_operations(&self.editor, raw_input).await
+        apply_operations(&self.editor, raw_input, None).await
     }
 
     /// The Responses custom tool the model calls.
@@ -445,9 +449,9 @@ impl<C: Send + Sync + 'static> SandboxApplyPatchTool<C> {
         let mut tool = CustomTool::<C>::new(
             "apply_patch",
             APPLY_PATCH_CUSTOM_TOOL_DESCRIPTION,
-            move |_ctx, raw_input| {
+            move |ctx, raw_input| {
                 let editor = editor.clone();
-                async move { apply_operations(&editor, &raw_input).await }
+                async move { apply_operations(&editor, &raw_input, Some(ctx.tool_call_id)).await }
             },
         )
         .with_format(apply_patch_custom_tool_format());
@@ -478,7 +482,8 @@ impl<C: Send + Sync + 'static> SandboxApplyPatchTool<C> {
                                 "apply_patch",
                                 Some("custom_tool_call"),
                             );
-                            for operation in operations {
+                            for mut operation in operations {
+                                operation.call_id = Some(call_id.clone());
                                 let needs = check(ctx.clone(), operation, call_id.clone()).await;
                                 if needs || ctx.is_tool_approved(&agent, &key, &call_id).is_some() {
                                     return needs;
@@ -494,8 +499,16 @@ impl<C: Send + Sync + 'static> SandboxApplyPatchTool<C> {
     }
 }
 
-async fn apply_operations(editor: &SandboxEditor, raw_input: &str) -> Result<String> {
-    let operations = parse_custom_input(raw_input)?;
+/// Apply the operations of one call; each carries `call_id`, the call they came from.
+async fn apply_operations(
+    editor: &SandboxEditor,
+    raw_input: &str,
+    call_id: Option<String>,
+) -> Result<String> {
+    let mut operations = parse_custom_input(raw_input)?;
+    for operation in &mut operations {
+        operation.call_id = call_id.clone();
+    }
     // Validate every operation before executing any of them. The raw paths are kept for
     // execution so an absolute model path does not lose its identity before the scoped editor
     // applies the run cwd.

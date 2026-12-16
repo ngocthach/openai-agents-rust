@@ -109,6 +109,27 @@ pub(crate) fn canonical_digest(payload: &Value) -> String {
 }
 
 /// Canonical JSON digest. Port of `_fingerprint`.
+/// SHA-256 (hex) of `payload` as Python's `json.dumps(sort_keys=True, separators=(",", ":"))`
+/// writes it, with its default `ensure_ascii=True`.
+#[cfg(feature = "mcp")]
+pub(crate) fn canonical_ascii_digest(payload: &Value) -> String {
+    let mut encoded = String::new();
+    write_canonical(payload, &mut encoded);
+    let mut ascii = String::with_capacity(encoded.len());
+    for c in encoded.chars() {
+        if c.is_ascii() {
+            ascii.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for unit in c.encode_utf16(&mut units) {
+                ascii.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    let out = Sha256::digest(ascii.as_bytes());
+    out.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn digest(payload: &Value) -> String {
     let mut encoded = String::new();
     write_canonical(payload, &mut encoded);

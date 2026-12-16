@@ -1,6 +1,8 @@
 //! Conversion of JSON schemas to the strict subset accepted by OpenAI structured outputs.
 //! Port of `agents.strict_schema`.
 
+use std::collections::BTreeSet;
+
 use serde_json::{Map, Value};
 
 use crate::error::{AgentsError, Result};
@@ -119,9 +121,95 @@ pub(crate) fn ensure_strict_json_schema_with(
     let mut budget = Budget {
         remaining: MAX_SCHEMA_NODES,
         reject_open_objects,
+        retained_refs: BTreeSet::new(),
+        has_recursive_ref: false,
     };
-    let strict = ensure_strict(schema.clone(), &root, &mut budget, 1, true, false)?;
+    let strict = ensure_strict(
+        schema.clone(),
+        &root,
+        &mut budget,
+        1,
+        true,
+        false,
+        Position::default(),
+    )?;
+    if budget.has_recursive_ref {
+        // The added `anyOf` list and reference object must fit the same limit on the next pass.
+        validate_depth(&strict, 1)?;
+        // Only pointers into schemas the walk normalizes in place can be kept.
+        for reference in &budget.retained_refs {
+            check_retained_ref(&strict, reference)?;
+        }
+    }
     ensure_strict_root(strict)
+}
+
+/// Allow a retained `$ref` only when its target is a schema the walk normalizes without moving
+/// it: a chain of `$defs`, `definitions`, `properties` and `items` steps. Port of
+/// `_check_retained_ref`.
+fn check_retained_ref(root: &Value, reference: &str) -> Result<()> {
+    if reference == "#" {
+        return Ok(());
+    }
+    let stable = parse_ref_path(reference).is_ok_and(|keys| {
+        let mut keys = keys.iter();
+        while let Some(key) = keys.next() {
+            match key.as_str() {
+                "$defs" | "definitions" | "properties" => {
+                    if keys.next().is_none() {
+                        return false;
+                    }
+                }
+                "items" => {}
+                _ => return false,
+            }
+        }
+        true
+    }) && resolve_ref(root, reference).is_ok();
+    if stable {
+        return Ok(());
+    }
+    Err(AgentsError::user(
+        "Strict conversion cannot verify a retained reference in this recursive schema. Use a \
+         reference to a named definition or disable strict mode.",
+    ))
+}
+
+/// Where a node sits in the walk.
+///
+/// `ancestors` are the schemas that enclose the node through a property or an array item: a
+/// `$ref` to one of them is recursive. `pending` are the schemas that still describe the very
+/// same value (the node itself, the alias it came through, the union it is a branch of); a
+/// reference only becomes recursive once the walk descends into a child value.
+#[derive(Clone, Default)]
+struct Position {
+    path: Vec<String>,
+    ancestors: BTreeSet<Vec<String>>,
+    pending: BTreeSet<Vec<String>>,
+}
+
+impl Position {
+    /// A subschema that describes the same value: a definition, a union branch, an `allOf` part.
+    fn same_value(&self, keys: &[&str]) -> Position {
+        let mut path = self.path.clone();
+        path.extend(keys.iter().map(|k| k.to_string()));
+        Position {
+            path,
+            ancestors: self.ancestors.clone(),
+            pending: self.pending.clone(),
+        }
+    }
+
+    /// The schema of a child value: a property or an array item.
+    fn child(&self, keys: &[&str]) -> Position {
+        let mut path = self.path.clone();
+        path.extend(keys.iter().map(|k| k.to_string()));
+        Position {
+            path,
+            ancestors: self.ancestors.union(&self.pending).cloned().collect(),
+            pending: BTreeSet::new(),
+        }
+    }
 }
 
 fn validate_depth(value: &Value, depth: usize) -> Result<()> {
@@ -166,6 +254,10 @@ fn ensure_strict_root(mut schema: Value) -> Result<Value> {
 struct Budget {
     remaining: usize,
     reject_open_objects: bool,
+    /// Every `$ref` left in the output.
+    retained_refs: BTreeSet<String>,
+    /// Set once a recursive `$ref` was kept rather than inlined.
+    has_recursive_ref: bool,
 }
 
 fn spend(budget: &mut Budget) -> Result<()> {
@@ -249,6 +341,7 @@ fn resolve_non_constraining_ref_chain(
     Ok(Value::Object(resolved))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ensure_strict(
     schema: Value,
     root: &Value,
@@ -256,6 +349,7 @@ fn ensure_strict(
     depth: usize,
     is_root: bool,
     inside_nested_resource: bool,
+    position: Position,
 ) -> Result<Value> {
     if depth > MAX_SCHEMA_DEPTH {
         return Err(AgentsError::user(
@@ -307,13 +401,17 @@ fn ensure_strict(
         }
     }
 
+    let mut here = position;
+    here.pending.insert(here.path.clone());
+
     for defs_key in ["$defs", "definitions"] {
         if let Some(Value::Object(defs)) = obj.get(defs_key).cloned() {
             let mut new_defs = Map::new();
             for (name, def) in defs {
+                let at = here.same_value(&[defs_key, &name]);
                 new_defs.insert(
                     name,
-                    ensure_strict(def, root, budget, next, false, inside_nested_resource)?,
+                    ensure_strict(def, root, budget, next, false, inside_nested_resource, at)?,
                 );
             }
             obj.insert(defs_key.into(), Value::Object(new_defs));
@@ -362,9 +460,10 @@ fn ensure_strict(
         obj.insert("required".into(), Value::Array(keys));
         let mut new_props = Map::new();
         for (k, v) in props {
+            let at = here.child(&["properties", &k]);
             new_props.insert(
                 k,
-                ensure_strict(v, root, budget, next, false, inside_nested_resource)?,
+                ensure_strict(v, root, budget, next, false, inside_nested_resource, at)?,
             );
         }
         obj.insert("properties".into(), Value::Object(new_props));
@@ -375,13 +474,21 @@ fn ensure_strict(
     {
         obj.insert(
             "items".into(),
-            ensure_strict(items, root, budget, next, false, inside_nested_resource)?,
+            ensure_strict(
+                items,
+                root,
+                budget,
+                next,
+                false,
+                inside_nested_resource,
+                here.child(&["items"]),
+            )?,
         );
     }
 
     if let Some(Value::Array(any_of)) = obj.get("anyOf").cloned() {
         let mut out = Vec::with_capacity(any_of.len());
-        for v in any_of {
+        for (i, v) in any_of.into_iter().enumerate() {
             out.push(ensure_strict(
                 v,
                 root,
@@ -389,6 +496,7 @@ fn ensure_strict(
                 next,
                 false,
                 inside_nested_resource,
+                here.same_value(&["anyOf", &i.to_string()]),
             )?);
         }
         obj.insert("anyOf".into(), Value::Array(out));
@@ -399,7 +507,7 @@ fn ensure_strict(
             Some(Value::Array(a)) => a.clone(),
             _ => Vec::new(),
         };
-        for v in one_of {
+        for (i, v) in one_of.into_iter().enumerate() {
             existing.push(ensure_strict(
                 v,
                 root,
@@ -407,6 +515,7 @@ fn ensure_strict(
                 next,
                 false,
                 inside_nested_resource,
+                here.same_value(&["oneOf", &i.to_string()]),
             )?);
         }
         obj.insert("anyOf".into(), Value::Array(existing));
@@ -435,7 +544,15 @@ fn ensure_strict(
                 };
                 resolve_non_constraining_ref_chain(root, e, budget)?
             } else {
-                ensure_strict(entry, root, budget, next, false, inside_nested_resource)?
+                ensure_strict(
+                    entry,
+                    root,
+                    budget,
+                    next,
+                    false,
+                    inside_nested_resource,
+                    here.same_value(&["allOf", "0"]),
+                )?
             };
             obj.remove("allOf");
             if !explicitly_closed {
@@ -449,10 +566,11 @@ fn ensure_strict(
                 next,
                 false,
                 inside_nested_resource,
+                here,
             );
         } else {
             let mut out = Vec::with_capacity(all_of.len());
-            for v in all_of {
+            for (i, v) in all_of.into_iter().enumerate() {
                 out.push(ensure_strict(
                     v,
                     root,
@@ -460,6 +578,7 @@ fn ensure_strict(
                     next,
                     false,
                     inside_nested_resource,
+                    here.same_value(&["allOf", &i.to_string()]),
                 )?);
             }
             obj.insert("allOf".into(), Value::Array(out));
@@ -479,11 +598,37 @@ fn ensure_strict(
                 "Expected `$ref: {r}` to resolve to an object"
             )));
         };
+        let ref_path = parse_ref_path(&r)?;
+        if here.ancestors.contains(&ref_path) {
+            // Inlining an enclosing schema would repeat forever. Keep the annotations and put
+            // the bare reference in a single-branch union, which accepts exactly the same values.
+            obj.remove("$ref");
+            obj.insert(
+                "anyOf".into(),
+                Value::Array(vec![serde_json::json!({ "$ref": r })]),
+            );
+            budget.has_recursive_ref = true;
+            return ensure_strict(
+                Value::Object(obj),
+                root,
+                budget,
+                next,
+                false,
+                inside_nested_resource,
+                here,
+            );
+        }
         obj.remove("$ref");
         let mut merged = resolved_obj;
         for (k, v) in obj {
             merged.insert(k, v);
         }
+        // The inlined schema is walked at its own location, so a reference back to it from
+        // inside is recognized as recursive.
+        let at = Position {
+            path: ref_path,
+            ..here
+        };
         return ensure_strict(
             Value::Object(merged),
             root,
@@ -491,11 +636,15 @@ fn ensure_strict(
             next,
             false,
             inside_nested_resource,
+            at,
         );
     }
 
     if budget.reject_open_objects && obj.contains_key("$ref") {
         return Err(AgentsError::user(UNVALIDATED_REF_ERROR));
+    }
+    if let Some(Value::String(reference)) = obj.get("$ref") {
+        budget.retained_refs.insert(reference.clone());
     }
 
     Ok(Value::Object(obj))
@@ -555,17 +704,8 @@ fn merge_single_all_of(entry: &Value, parent: &Map<String, Value>) -> Result<Map
 
 /// Resolve a local `#/...` JSON pointer against the schema root.
 pub fn resolve_ref(root: &Value, reference: &str) -> Result<Value> {
-    // The fragment is percent-decoded before it is split into JSON pointer segments, as Python's
-    // `unquote` does; `%2F` therefore separates segments too.
-    let decoded = percent_decode_ref(reference)?;
-    let Some(path) = decoded.strip_prefix("#/") else {
-        return Err(AgentsError::user(format!(
-            "Unexpected $ref format {reference:?}; does not start with #/"
-        )));
-    };
     let mut current = root;
-    for raw in path.split('/') {
-        let key = raw.replace("~1", "/").replace("~0", "~");
+    for key in parse_ref_path(reference)? {
         current = match current {
             Value::Object(m) => m.get(&key).ok_or_else(|| {
                 AgentsError::user(format!(
@@ -597,6 +737,27 @@ pub fn resolve_ref(root: &Value, reference: &str) -> Result<Value> {
         }
     }
     Ok(current.clone())
+}
+
+/// The decoded JSON pointer keys a local `#` or `#/...` `$ref` names. Port of
+/// `_parse_ref_path`.
+fn parse_ref_path(reference: &str) -> Result<Vec<String>> {
+    // The fragment is percent-decoded before it is split into JSON pointer segments, as Python's
+    // `unquote` does; `%2F` therefore separates segments too.
+    let decoded = percent_decode_ref(reference)?;
+    // `#` names the root itself; schemars refers to a recursive root type that way.
+    if decoded == "#" {
+        return Ok(Vec::new());
+    }
+    let Some(path) = decoded.strip_prefix("#/") else {
+        return Err(AgentsError::user(format!(
+            "Unexpected $ref format {reference:?}; does not start with #/"
+        )));
+    };
+    Ok(path
+        .split('/')
+        .map(|raw| raw.replace("~1", "/").replace("~0", "~"))
+        .collect())
 }
 
 /// Percent-decode a `$ref`. A `%` not followed by two hex digits is kept as-is, as `unquote`

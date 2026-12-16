@@ -831,15 +831,108 @@ async fn install_uses_the_images_package_manager() {
     assert_eq!(alpine.commands()[2], "apk add --no-cache s3fs-fuse");
 
     let debian = FakeMountSession::new(vec![failed(), result(0, "apt", ""), ok(), ok(), ok()]);
-    activate(BlaxelCloudBucketMountConfig::gcs("b"), &debian, "/m")
+    activate(BlaxelCloudBucketMountConfig::s3("b"), &debian, "/m")
         .await
         .expect("mount");
-    let install = &debian.commands()[2];
-    assert!(install.contains("gcsfuse"), "{install}");
     assert!(
-        install.contains("apt-get install -y -qq gcsfuse"),
-        "{install}"
+        debian.commands()[2].contains("apt-get install -y -qq s3fs"),
+        "{:?}",
+        debian.commands()
     );
+}
+
+fn gcs_config(with_key: bool) -> BlaxelCloudBucketMountConfig {
+    let config = BlaxelCloudBucketMountConfig::gcs("example-bucket");
+    if with_key {
+        config.with_service_account_key("{\"type\":\"service_account\"}")
+    } else {
+        config
+    }
+}
+
+/// `test_activate_gcs_installs_verified_gcsfuse`: a missing gcsfuse is installed from the pinned
+/// release, verified before use, from the host the image's package manager needs.
+#[tokio::test]
+async fn a_missing_gcsfuse_is_installed_from_a_verified_release() {
+    for with_key in [false, true] {
+        for package_manager in ["apk", "apt"] {
+            let session = FakeMountSession::new(vec![
+                failed(),
+                result(0, package_manager, ""),
+                result(0, "x86_64", ""),
+                ok(),
+            ]);
+
+            activate(gcs_config(with_key), &session, "/workspace/data")
+                .await
+                .expect("mount");
+
+            let commands = session.commands();
+            assert_eq!(commands[2], "uname -m");
+            let install = &commands[3];
+            assert!(install.contains("sha256sum --check --strict"), "{install}");
+            assert!(install.contains("gcsfuse_4.0.0_amd64.deb"), "{install}");
+            let host = if package_manager == "apk" {
+                "github.com"
+            } else {
+                "packages.cloud.google.com"
+            };
+            assert!(install.contains(&format!("https://{host}/")), "{install}");
+            assert!(starts_with_any(&commands, "gcsfuse "), "{commands:?}");
+            assert_eq!(session.writes().len(), usize::from(with_key));
+        }
+    }
+}
+
+/// `test_activate_gcs_stops_on_checksum_failure`: a download that fails verification is not
+/// retried, and the mount writes no credentials.
+#[tokio::test]
+async fn a_gcsfuse_checksum_failure_stops_the_mount() {
+    for with_key in [false, true] {
+        let session = FakeMountSession::new(vec![
+            failed(),
+            result(0, "apt", ""),
+            result(0, "aarch64", ""),
+            result(86, "", ""),
+        ]);
+
+        let error = activate(gcs_config(with_key), &session, "/workspace/data")
+            .await
+            .expect_err("verification fails");
+
+        assert_eq!(
+            error.message,
+            "gcsfuse installation checksum verification failed"
+        );
+        let commands = session.commands();
+        assert_eq!(commands.len(), 4, "{commands:?}");
+        assert!(
+            commands[3].contains("gcsfuse_4.0.0_arm64.deb"),
+            "{commands:?}"
+        );
+        assert!(session.writes().is_empty());
+    }
+}
+
+/// gcsfuse publishes packages for amd64 and arm64 only; any other machine must preinstall it.
+#[tokio::test]
+async fn gcsfuse_is_not_installed_on_an_unsupported_machine() {
+    let session = FakeMountSession::new(vec![
+        failed(),
+        result(0, "apt", ""),
+        result(0, "riscv64", ""),
+    ]);
+
+    let error = activate(gcs_config(false), &session, "/workspace/data")
+        .await
+        .expect_err("unsupported machine");
+
+    assert!(
+        error.message.contains("requires amd64 or arm64"),
+        "{}",
+        error.message
+    );
+    assert_eq!(session.commands().len(), 3);
 }
 
 /// `test_install_tool_fails_after_retries`
@@ -1153,4 +1246,61 @@ async fn mount_logs_follow_the_tool_data_policy() {
     }
     openai_agents_sdk::debug::set_dont_log_model_data(true);
     openai_agents_sdk::debug::set_dont_log_tool_data(true);
+}
+
+/// `test_drive_rejects_provider_failure` and
+/// `test_read_only_drive_rejects_explicit_writable_response`:
+/// a mount the API reports as failed, or as writable when read-only was asked for, is refused;
+/// a read-only request is sent as such, and a reply that does not say is accepted.
+#[tokio::test]
+async fn a_drive_mount_reply_must_confirm_success_and_read_only_mode() {
+    use serde_json::json;
+    let cases = [
+        (false, json!({"success": false}), Some("reported failure")),
+        (
+            true,
+            json!({"success": true, "readOnly": false}),
+            Some("writable mount"),
+        ),
+        (
+            true,
+            json!({"success": true, "read_only": false}),
+            Some("writable mount"),
+        ),
+        (true, json!({"success": true, "readOnly": true}), None),
+        (true, json!({"success": true}), None),
+        (false, json!({"success": true, "readOnly": false}), None),
+    ];
+    for (read_only, reply, refused) in cases {
+        let case = format!("read_only={read_only} reply={reply}");
+        let world = Shared::new(World {
+            drive_mount_reply: Some(reply.clone()),
+            ..World::default()
+        });
+        let server = start(world).await;
+        let session = session_with(&server, options(&server.base_url), root_manifest()).await;
+        let strategy = BlaxelDriveMountStrategy::new(
+            BlaxelDriveMountConfig::new("test-drive")
+                .with_drive_path("/reports")
+                .with_read_only(read_only),
+        );
+        let mount = Mount::new(Arc::new(strategy.clone()));
+
+        let outcome = strategy.activate(&mount, &*session, "/mnt/data").await;
+
+        assert_eq!(
+            server.find("POST", "/drives/mount").json()["readOnly"],
+            json!(read_only),
+            "{case}"
+        );
+        match refused {
+            Some(reason) => {
+                let error = outcome.expect_err(&case);
+                assert_eq!(error.code, ErrorCode::MountFailed, "{case}");
+                assert!(error.message.contains(reason), "{case}: {}", error.message);
+            }
+            None => outcome.expect(&case),
+        }
+        server.stop();
+    }
 }

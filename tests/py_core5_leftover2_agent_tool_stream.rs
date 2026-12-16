@@ -864,7 +864,7 @@ async fn a_full_backlog_stops_the_nested_run_and_fails_the_call() {
             _ => {
                 let output = outcome.unwrap();
                 assert_eq!(
-                    output, "An error occurred while running the tool. Please try again.",
+                    output, "An error occurred while running the tool.",
                     "{label}"
                 );
                 assert!(!output.contains("synthetic delta"));

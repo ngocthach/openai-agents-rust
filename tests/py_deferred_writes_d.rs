@@ -842,3 +842,302 @@ async fn a_handoff_filter_distinguishes_equal_preambles() {
         }
     }
 }
+
+/// Rewrite the `read_secret` call's arguments. `rebuild` builds a fresh public [`RunItem`]
+/// instead of editing a clone, so it carries none of the run's private bookkeeping.
+fn redact_secret_call(rebuild: bool) -> impl Fn(HandoffInputData) -> HandoffInputData {
+    move |mut data: HandoffInputData| {
+        data.pre_handoff_items = data
+            .pre_handoff_items
+            .into_iter()
+            .map(|item| match &item.kind {
+                RunItemKind::ToolCall { raw_item }
+                    if raw_item.get("name").and_then(Value::as_str) == Some("read_secret") =>
+                {
+                    let mut raw_item = raw_item.clone();
+                    raw_item["arguments"] = Value::String(r#"{"query":"allowed"}"#.into());
+                    if rebuild {
+                        RunItem::new(item.agent.clone(), RunItemKind::ToolCall { raw_item })
+                    } else {
+                        let mut item = item.clone();
+                        item.kind = RunItemKind::ToolCall { raw_item };
+                        item
+                    }
+                }
+                _ => item,
+            })
+            .collect();
+        data
+    }
+}
+
+fn secret_handoff_agent_with(
+    filter: Option<Box<dyn Fn(HandoffInputData) -> HandoffInputData + Send + Sync>>,
+    query: &str,
+    extra_calls: bool,
+) -> Agent<()> {
+    let secret = call(
+        "read_secret",
+        &format!(r#"{{"query":"{query}"}}"#),
+        "call_SECRET",
+    );
+    let first = if extra_calls {
+        vec![
+            call("look_up", r#"{"query":"public"}"#, "call_UNRELATED"),
+            secret,
+            call("transfer_to_target", "{}", "call_HANDOFF"),
+        ]
+    } else {
+        vec![secret, call("transfer_to_target", "{}", "call_HANDOFF")]
+    };
+    let target = handoff(done_target());
+    let target = match filter {
+        Some(filter) => target.with_input_filter(filter),
+        None => target,
+    };
+    Agent::<()>::new("deferred repro (secret)")
+        .with_instructions("x")
+        .with_tool(read_secret())
+        .with_tool(look_up())
+        .with_handoff(target)
+        .with_output_guardrail(ok_guardrail())
+        .with_tool_use_behavior(deferring())
+        .with_model_instance(model_with(vec![first, vec![assistant_message("done")]]))
+}
+
+/// The redaction cases: no filter, an edited clone, and a rebuilt item.
+fn redaction_cases() -> [(&'static str, Option<bool>); 3] {
+    [
+        ("none", None),
+        ("edited", Some(false)),
+        ("rebuilt", Some(true)),
+    ]
+}
+
+fn boxed_redaction(
+    rebuild: Option<bool>,
+) -> Option<Box<dyn Fn(HandoffInputData) -> HandoffInputData + Send + Sync>> {
+    rebuild.map(|rebuild| {
+        Box::new(redact_secret_call(rebuild))
+            as Box<dyn Fn(HandoffInputData) -> HandoffInputData + Send + Sync>
+    })
+}
+
+fn secret_call_arguments(items: &[InputItem]) -> Vec<(String, Value)> {
+    items
+        .iter()
+        .filter(|i| i.item_type() == Some("function_call"))
+        .map(|i| {
+            let v = i.as_value();
+            (
+                v["call_id"].as_str().unwrap_or_default().to_string(),
+                serde_json::from_str(v["arguments"].as_str().unwrap_or("{}")).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Python's `test_deferred_call_arguments_follow_the_handoff_history_view`: the Session stores
+/// the call as the handoff filter left it, while the approved tool still ran with the original
+/// arguments.
+#[tokio::test]
+async fn deferred_call_arguments_follow_the_handoff_history_view() {
+    openai_agents_sdk::set_tracing_disabled(true);
+    const SENTINEL: &str = "SYNTHETIC-ARGUMENT-REDACTED-1171";
+    for streamed in [false, true] {
+        for (id, rebuild) in redaction_cases() {
+            let label = format!("streamed={streamed} filter={id}");
+            let agent = secret_handoff_agent_with(boxed_redaction(rebuild), SENTINEL, false);
+            let session = Arc::new(ListSession::new("test"));
+            let state = parked_and_approved(&agent, &session, streamed).await;
+            // The pending approval keeps the original arguments for the authorized execution.
+            assert!(
+                state.get_interruptions().is_empty()
+                    || state.to_json().unwrap().to_string().contains(SENTINEL),
+                "{label}"
+            );
+            drive(&agent, state, Some(session.clone()), streamed, false)
+                .await
+                .unwrap();
+
+            let items = session.items();
+            let pair: Vec<_> = items
+                .iter()
+                .filter(|i| {
+                    i.as_value().get("call_id").and_then(Value::as_str) == Some("call_SECRET")
+                })
+                .collect();
+            assert_eq!(
+                pair.iter()
+                    .map(|i| i.item_type().unwrap())
+                    .collect::<Vec<_>>(),
+                PAIR,
+                "{label}"
+            );
+            let expected = if rebuild.is_some() {
+                "allowed"
+            } else {
+                SENTINEL
+            };
+            let arguments: Value =
+                serde_json::from_str(pair[0].as_value()["arguments"].as_str().unwrap()).unwrap();
+            assert_eq!(arguments, serde_json::json!({"query": expected}), "{label}");
+            assert_eq!(pair[1].as_value()["output"], "SECRET-VALUE-42", "{label}");
+            assert_eq!(
+                mentions(&items, SENTINEL) > 0,
+                rebuild.is_none(),
+                "{label}: {items:?}"
+            );
+            assert_paired(&items, &label);
+        }
+    }
+}
+
+/// Python's `test_replacement_call_arguments_preserve_an_unrelated_call`: a filter that rebuilds
+/// one call leaves its siblings as they were, live and across a detached checkpoint.
+#[tokio::test]
+async fn replacement_call_arguments_preserve_an_unrelated_call() {
+    openai_agents_sdk::set_tracing_disabled(true);
+    for streamed in [false, true] {
+        for detached in [false, true] {
+            let label = format!("streamed={streamed} detached={detached}");
+            let agent =
+                secret_handoff_agent_with(boxed_redaction(Some(true)), "SYNTHETIC-PRIVATE", true);
+            let session = Arc::new(ListSession::new("test"));
+            let mut state = parked_and_approved(&agent, &session, streamed).await;
+            if detached {
+                let outcome = drive(&agent, state, None, true, true).await.unwrap();
+                // The live checkpoint: like Python's, its JSON does not restore, because the
+                // filtered history no longer matches the executed call's fingerprint.
+                state = outcome.state.expect("a checkpoint");
+                let held = state.to_json().unwrap()["pending_session_write"].to_string();
+                assert!(!held.contains("SYNTHETIC-PRIVATE"), "{label}: {held}");
+            }
+            drive(&agent, state, Some(session.clone()), streamed, false)
+                .await
+                .unwrap();
+
+            let items = session.items();
+            assert_eq!(
+                secret_call_arguments(&items),
+                vec![
+                    (
+                        "call_UNRELATED".into(),
+                        serde_json::json!({"query": "public"})
+                    ),
+                    (
+                        "call_SECRET".into(),
+                        serde_json::json!({"query": "allowed"})
+                    ),
+                    ("call_HANDOFF".into(), serde_json::json!({})),
+                ],
+                "{label}"
+            );
+            assert_eq!(
+                mentions(&items, "SYNTHETIC-PRIVATE"),
+                0,
+                "{label}: {items:?}"
+            );
+            assert_paired(&items, &label);
+        }
+    }
+}
+
+/// Python's `test_redacted_deferred_call_survives_detached_checkpoint_and_live_reattach`: a
+/// detached resume holds the turn as the filter left it, and the live reattach settles it.
+#[tokio::test]
+async fn redacted_deferred_call_survives_detached_checkpoint_and_live_reattach() {
+    openai_agents_sdk::set_tracing_disabled(true);
+    const SENTINEL: &str = "SYNTHETIC-ARGUMENT-REDACTED-1171";
+    for streamed in [false, true] {
+        for (id, rebuild) in redaction_cases() {
+            let label = format!("streamed={streamed} filter={id}");
+            let filtered = rebuild.is_some();
+            let agent = secret_handoff_agent_with(boxed_redaction(rebuild), SENTINEL, false);
+            let session = Arc::new(ListSession::new("test"));
+            let state = parked_and_approved(&agent, &session, true).await;
+
+            let detached = drive(&agent, state, None, true, true).await.unwrap();
+            let checkpoint = detached.state.expect("a checkpoint");
+            let wire = checkpoint.to_json().unwrap();
+            // Session redaction does not rewrite the raw execution record.
+            assert!(
+                wire["model_responses"].to_string().contains(SENTINEL),
+                "{label}"
+            );
+            let held = wire["pending_session_write"]["items"]
+                .as_array()
+                .unwrap()
+                .clone();
+            assert_eq!(
+                held.iter().any(|i| i.to_string().contains(SENTINEL)),
+                !filtered,
+                "{label}: {held:?}"
+            );
+            let held_call = held
+                .iter()
+                .find(|i| i["call_id"] == "call_SECRET" && i["type"] == "function_call")
+                .expect("the held call");
+            let expected = if filtered { "allowed" } else { SENTINEL };
+            assert_eq!(
+                serde_json::from_str::<Value>(held_call["arguments"].as_str().unwrap()).unwrap(),
+                serde_json::json!({"query": expected}),
+                "{label}"
+            );
+
+            drive(&agent, checkpoint, Some(session.clone()), streamed, false)
+                .await
+                .unwrap();
+            let items = session.items();
+            assert_eq!(
+                mentions(&items, SENTINEL) > 0,
+                !filtered,
+                "{label}: {items:?}"
+            );
+            let pair: Vec<_> = items
+                .iter()
+                .filter(|i| {
+                    i.as_value().get("call_id").and_then(Value::as_str) == Some("call_SECRET")
+                })
+                .collect();
+            assert_eq!(
+                pair.iter()
+                    .map(|i| i.item_type().unwrap())
+                    .collect::<Vec<_>>(),
+                PAIR,
+                "{label}"
+            );
+            assert_eq!(pair[1].as_value()["output"], "SECRET-VALUE-42", "{label}");
+            assert_paired(&items, &label);
+        }
+    }
+}
+
+/// A detached resume whose handoff filter empties the turn keeps the held record, so the
+/// reattach still settles against the original Session: the history gets the run's input and
+/// the target's answer, and none of the filtered calls.
+#[tokio::test]
+async fn an_emptied_detached_turn_keeps_its_held_record() {
+    openai_agents_sdk::set_tracing_disabled(true);
+    let agent = secret_handoff_agent(remove_all_tools);
+    let session = Arc::new(ListSession::new("test"));
+    let state = parked_and_approved(&agent, &session, true).await;
+
+    let detached = drive(&agent, state, None, true, true).await.unwrap();
+    let checkpoint = detached.state.expect("a checkpoint");
+    let held = checkpoint.to_json().unwrap()["pending_session_write"].clone();
+    assert_eq!(held["held"], true, "{held}");
+    assert_eq!(held["session_id"], "test", "{held}");
+
+    drive(&agent, checkpoint, Some(session.clone()), false, false)
+        .await
+        .unwrap();
+    let items = session.items();
+    assert_eq!(mentions(&items, "SECRET-VALUE-42"), 0, "{items:?}");
+    assert!(calls_of(&items).is_empty(), "{items:?}");
+    assert_eq!(
+        items.first().map(|i| i.as_value()["content"].clone()),
+        Some("do the thing".into())
+    );
+    assert_paired(&items, "emptied");
+}

@@ -44,7 +44,7 @@ async fn mixed_tool_calls_preserve_shell_output_when_function_tool_fails() {
             assert_eq!(raw_item["type"], "function_call_output");
             assert_eq!(
                 raw_item["output"],
-                "An error occurred while running the tool. Please try again."
+                "An error occurred while running the tool."
             );
         }
         other => panic!("expected function output, got {other:?}"),

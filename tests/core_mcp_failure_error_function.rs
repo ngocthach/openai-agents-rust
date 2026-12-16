@@ -94,7 +94,7 @@ async fn the_default_handler_reports_the_failure_to_the_model() {
     let output = model.last_call().unwrap().input.last().unwrap().clone();
     assert_eq!(
         output.as_value()["output"],
-        json!("An error occurred while running the tool. Please try again."),
+        json!("An error occurred while running the tool."),
         "the default message never exposes the upstream error"
     );
 }

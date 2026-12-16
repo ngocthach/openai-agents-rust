@@ -41,6 +41,8 @@ pub struct World {
     pub fs_write_failures: usize,
     /// The status of `POST /drives/mount`, and of `DELETE /drives/mount/...`.
     pub drive_mount_status: Option<u16>,
+    /// The body of a successful `POST /drives/mount`: `None` reports `{"success": true}`.
+    pub drive_mount_reply: Option<Value>,
     pub drive_unmount_status: Option<u16>,
     pub fs_delete_status: Option<u16>,
     pub fs_list_status: Option<u16>,
@@ -233,7 +235,11 @@ pub async fn start(world: Shared<World>) -> MockServer {
             ("POST", "/process") => process_reply(&world, request),
             ("POST", "/drives/mount") => match w.drive_mount_status {
                 Some(status) => MockResponse::error(status, "drive mount failed"),
-                None => MockResponse::json(json!({ "success": true })),
+                None => MockResponse::json(
+                    w.drive_mount_reply
+                        .clone()
+                        .unwrap_or_else(|| json!({ "success": true })),
+                ),
             },
             ("DELETE", p) if p.starts_with("/drives/mount/") => match w.drive_unmount_status {
                 Some(status) => MockResponse::error(status, "drive unmount failed"),

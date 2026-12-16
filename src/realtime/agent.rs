@@ -306,7 +306,18 @@ impl<C: Send + Sync + 'static> RealtimeAgent<C> {
             );
         }
 
-        tools.extend(filter_enabled_tools(self.function_tools(), context, &self.name).await?);
+        for tool in filter_enabled_tools(self.function_tools(), context, &self.name).await? {
+            // An MCP tool converted elsewhere still answers to this agent's policy.
+            #[cfg(feature = "mcp")]
+            if let Some(bound) = crate::mcp::util::bind_agent_approval_policy(
+                &tool,
+                &self.mcp_config.tool_needs_approval,
+            )? {
+                tools.push(Arc::new(bound));
+                continue;
+            }
+            tools.push(tool);
+        }
         Ok(tools)
     }
 

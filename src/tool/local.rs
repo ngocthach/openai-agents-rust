@@ -942,8 +942,15 @@ impl<C> ApplyPatchTool<C> {
 }
 
 /// Parse the operations of an `apply_patch_call` (`operations` list or single `operation`).
+///
+/// Every operation carries the call's `call_id`, when it has one.
 pub fn parse_apply_patch_operations(call: &Value) -> Result<Vec<ApplyPatchOperation>> {
-    fn one(raw: &Value) -> Result<ApplyPatchOperation> {
+    let call_id = call
+        .get("call_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let one = |raw: &Value| -> Result<ApplyPatchOperation> {
         let ty = raw.get("type").and_then(Value::as_str).unwrap_or("None");
         let op_type = match ty {
             "create_file" => crate::editor::ApplyPatchOperationType::CreateFile,
@@ -990,8 +997,9 @@ pub fn parse_apply_patch_operations(call: &Value) -> Result<Vec<ApplyPatchOperat
             path: path.to_string(),
             diff,
             move_to,
+            call_id: call_id.clone(),
         })
-    }
+    };
     if let Some(list) = call.get("operations").and_then(Value::as_array) {
         if list.is_empty() {
             return Err(AgentsError::model_behavior(

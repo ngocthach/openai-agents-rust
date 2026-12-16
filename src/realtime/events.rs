@@ -67,6 +67,8 @@ pub enum RealtimeSessionEvent<C> {
         tool: Arc<FunctionTool<C>>,
         /// JSON-encoded arguments.
         arguments: String,
+        /// The ID of the model's tool call.
+        call_id: String,
         /// Common event info.
         info: RealtimeEventInfo<C>,
     },
@@ -80,6 +82,8 @@ pub enum RealtimeSessionEvent<C> {
         arguments: String,
         /// The output of the call.
         output: ToolOutput,
+        /// The ID of the model's tool call.
+        call_id: String,
         /// Common event info.
         info: RealtimeEventInfo<C>,
     },
@@ -239,11 +243,13 @@ impl<C> Clone for RealtimeSessionEvent<C> {
                 agent,
                 tool,
                 arguments,
+                call_id,
                 info,
             } => RealtimeSessionEvent::ToolStart {
                 agent: agent.clone(),
                 tool: tool.clone(),
                 arguments: arguments.clone(),
+                call_id: call_id.clone(),
                 info: info.clone(),
             },
             RealtimeSessionEvent::ToolEnd {
@@ -251,12 +257,14 @@ impl<C> Clone for RealtimeSessionEvent<C> {
                 tool,
                 arguments,
                 output,
+                call_id,
                 info,
             } => RealtimeSessionEvent::ToolEnd {
                 agent: agent.clone(),
                 tool: tool.clone(),
                 arguments: arguments.clone(),
                 output: output.clone(),
+                call_id: call_id.clone(),
                 info: info.clone(),
             },
             RealtimeSessionEvent::ToolApprovalRequired {

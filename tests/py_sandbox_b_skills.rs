@@ -1113,6 +1113,8 @@ struct RecordingSession {
     read_users: Mutex<Vec<Option<String>>>,
     write_users: Mutex<Vec<Option<String>>>,
     mkdir_users: Mutex<Vec<Option<String>>>,
+    /// Paths read only to check that they exist and are readable.
+    availability_reads: Mutex<Vec<String>>,
 }
 
 impl RecordingSession {
@@ -1123,6 +1125,7 @@ impl RecordingSession {
             read_users: Mutex::default(),
             write_users: Mutex::default(),
             mkdir_users: Mutex::default(),
+            availability_reads: Mutex::default(),
         }
     }
 }
@@ -1172,6 +1175,17 @@ impl SandboxSession for RecordingSession {
     async fn read_file_as(&self, path: &str, user: Option<&User>) -> SandboxResult<Vec<u8>> {
         self.read_users.lock().unwrap().push(name_of(user));
         self.inner.read_file(path).await
+    }
+    async fn read_for_availability(
+        &self,
+        path: &str,
+        user: Option<&User>,
+    ) -> SandboxResult<Vec<u8>> {
+        self.availability_reads
+            .lock()
+            .unwrap()
+            .push(path.to_string());
+        self.inner.read_for_availability(path, user).await
     }
     async fn write_file_as(
         &self,
@@ -1308,4 +1322,131 @@ async fn load_skill_materializes_as_the_bound_user() {
         assert!(mkdirs.iter().all(|user| *user == named));
     }
     client.delete(session.inner.clone()).await.ok();
+}
+
+/// A workspace for `skills`, started on UnixLocal from `manifest`.
+async fn started(
+    skills: &Skills,
+    manifest: Manifest,
+) -> (
+    UnixLocalSandboxClient,
+    Arc<dyn SandboxSession>,
+    CapabilityBinding,
+) {
+    let manifest = skills.try_process_manifest(manifest).unwrap();
+    let client = UnixLocalSandboxClient::new();
+    let session = client.create(Some(manifest)).await.unwrap();
+    session.start().await.unwrap();
+    let binding = CapabilityBinding::new(session.clone());
+    (client, session, binding)
+}
+
+fn demo_skill(name: &str) -> Entry {
+    Entry::dir().with_child(
+        name,
+        Entry::dir()
+            .with_description("demo skill")
+            .with_child("SKILL.md", Entry::file(b"# Demo\n".to_vec())),
+    )
+}
+
+/// Python: `test_instructions_omit_unmaterialized_from_skills_when_manifest_predeclares_dir`.
+/// The manifest already declares the skills directory, so the declared skill is never written
+/// and must not be advertised.
+#[tokio::test]
+async fn a_declared_skill_that_was_not_materialized_is_omitted() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(temp.path()).unwrap();
+    let skills = Skills::from_entry(demo_skill("demo"));
+    let (client, session, binding) = started(
+        &skills,
+        Manifest::new()
+            .with_root(workspace.to_string_lossy())
+            .with_entry(".agents", Entry::dir()),
+    )
+    .await;
+
+    assert!(!workspace.join(".agents/demo/SKILL.md").exists());
+    assert_eq!(instructions(&skills, &binding).await, None);
+    client.delete(session).await.ok();
+}
+
+/// Python: `test_declared_skill_stays_available_when_listing_misses_it` (shallow listing). The
+/// listing of the skills root shows only `nested`, which holds no SKILL.md; the declared
+/// `nested/demo` skill is still readable and listed.
+#[tokio::test]
+async fn a_declared_skill_a_shallow_listing_misses_stays_available() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(temp.path()).unwrap();
+    let skills = Skills::from_entry(demo_skill("nested/demo"));
+    let (client, session, binding) = started(
+        &skills,
+        Manifest::new().with_root(workspace.to_string_lossy()),
+    )
+    .await;
+
+    assert!(workspace.join(".agents/nested/demo/SKILL.md").exists());
+    let text = instructions(&skills, &binding).await.expect("instructions");
+    assert!(
+        text.contains("- nested/demo: demo skill (file: ") && text.contains(".agents/nested/demo)"),
+        "{text}"
+    );
+    client.delete(session).await.ok();
+}
+
+/// Python: `test_declared_skill_availability_bounds_provider_read_and_caches`. A declared skill
+/// is checked through the session's availability read, which a backend may bound, not through a
+/// full read of its SKILL.md.
+#[tokio::test]
+async fn a_declared_skill_is_checked_with_an_availability_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(temp.path()).unwrap();
+    let skills = Skills::from_entry(demo_skill("nested/demo"));
+    let (client, session, _) = started(
+        &skills,
+        Manifest::new().with_root(workspace.to_string_lossy()),
+    )
+    .await;
+    let recording = Arc::new(RecordingSession::new(session.clone()));
+    let binding = CapabilityBinding::new(recording.clone());
+
+    let text = instructions(&skills, &binding).await.expect("instructions");
+
+    assert!(text.contains("- nested/demo: demo skill"), "{text}");
+    let skill_file = format!("{}/.agents/nested/demo/SKILL.md", workspace.display());
+    assert_eq!(
+        *recording.availability_reads.lock().unwrap(),
+        vec![skill_file]
+    );
+    client.delete(session).await.ok();
+}
+
+/// Python: the `*_below_key` rows of `test_parse_frontmatter`. A plain value may start on the
+/// line below its key; a mapping, sequence, quoted key, anchor or block header there is not a
+/// description.
+#[test]
+fn a_description_may_start_on_the_next_line() {
+    let cases = [
+        (
+            "description:\n  first line\n  second line",
+            "first line second line",
+        ),
+        ("description:\n\n  # note\n  first\n\n  last", "first\nlast"),
+        (
+            "description:\n  triage # note: nightly",
+            "triage # note: nightly",
+        ),
+        ("description:\n  triage#tag: nightly", ""),
+        ("description:\n  nested: value", ""),
+        ("description:\n  - entry", ""),
+        ("description:\n  \"nested\": \"value\"", ""),
+        ("description:\n  &anchor\n    nested: value", ""),
+        ("description:\n  >\n    first\n    second", ""),
+    ];
+    for (body, expected) in cases {
+        let markdown = format!("---\nname: discovered-skill\n{body}\n---\n\n# Skill\n");
+        let metadata = parse_frontmatter(&markdown);
+        assert_eq!(metadata["name"], "discovered-skill", "{body:?}");
+        assert_eq!(metadata["description"], expected, "{body:?}");
+    }
 }

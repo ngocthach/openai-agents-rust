@@ -2358,6 +2358,7 @@ async fn apply_patch_refuses_to_create_over_an_existing_file() {
             path: "notes.md".to_string(),
             diff: Some("+replacement\n".to_string()),
             move_to: None,
+            call_id: None,
         })
         .await
         .unwrap_err();
@@ -2717,6 +2718,7 @@ async fn an_extra_path_grant_widens_reads_but_not_writes() {
             path: corpus_path.join("new.txt").to_string_lossy().into_owned(),
             diff: Some("+written\n".to_string()),
             move_to: None,
+            call_id: None,
         })
         .await
         .unwrap_err();

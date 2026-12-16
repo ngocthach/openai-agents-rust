@@ -1072,3 +1072,101 @@ async fn rejected_custom_tool_resume_emits_output_when_current_tool_is_missing()
         assert_eq!(outputs, 1, "serialize={serialize}");
     }
 }
+
+/// Python: `test_resume_keeps_sibling_approvals_with_the_same_local_call_id`. Each child agent
+/// pauses on a call with the same local id; call ids are local to a run, so approving some
+/// children must keep every other child's pending approval, live or after a JSON round trip.
+#[tokio::test]
+async fn resume_keeps_sibling_child_approvals_with_the_same_local_call_id() {
+    let owners = ["A", "B", "C", "D", "E", "F", "G", "H"];
+    for streamed in [false, true] {
+        for round_trip in [false, true] {
+            for approved_count in [3usize, owners.len()] {
+                let label = format!(
+                    "streamed={streamed} round_trip={round_trip} approved={approved_count}"
+                );
+                let executed = log();
+                let parent_model = model();
+                parent_model.add_turn(
+                    owners
+                        .iter()
+                        .map(|owner| {
+                            function_call_with_id(
+                                format!("delegate_{owner}"),
+                                r#"{"input":"go"}"#,
+                                *owner,
+                            )
+                        })
+                        .collect(),
+                );
+                parent_model.add_turn(vec![assistant_message("done")]);
+                let mut parent = Agent::<()>::new("parent").with_model_instance(parent_model);
+                for owner in owners {
+                    let child_model = model();
+                    child_model.add_turn(vec![function_call_with_id(
+                        "confirm",
+                        format!(r#"{{"value":"{owner}"}}"#),
+                        "shared",
+                    )]);
+                    child_model.add_turn(vec![assistant_message(owner)]);
+                    let child = Agent::<()>::new(owner)
+                        .with_tool(record_value("confirm", &executed, true))
+                        .with_model_instance(child_model);
+                    parent = parent.with_tool(
+                        Arc::new(child).as_tool(format!("delegate_{owner}"), "Run the child."),
+                    );
+                }
+                let parent = Arc::new(parent);
+                let run = async |input: openai_agents_sdk::RunInput| {
+                    if streamed {
+                        let mut result = Runner::run_streamed(&parent, input);
+                        {
+                            use futures::StreamExt;
+                            let mut events = std::pin::pin!(result.stream_events());
+                            while let Some(event) = events.next().await {
+                                event.unwrap();
+                            }
+                        }
+                        result.into_result().expect("finished")
+                    } else {
+                        Runner::run(&parent, input).await.unwrap()
+                    }
+                };
+
+                let paused = run("start".into()).await;
+                let mut pending: Vec<String> = paused
+                    .interruptions
+                    .iter()
+                    .map(|i| i.agent.clone())
+                    .collect();
+                pending.sort();
+                assert_eq!(pending, owners, "{label}");
+                let mut state = paused.to_state();
+                if round_trip {
+                    state = RunState::from_json(state.to_json().unwrap()).unwrap();
+                }
+                for item in state.get_interruptions() {
+                    if owners[..approved_count].contains(&item.agent.as_str()) {
+                        state.approve(&item, false);
+                    }
+                }
+                let resumed = run(state.into()).await;
+                let mut still_pending: Vec<String> = resumed
+                    .interruptions
+                    .iter()
+                    .map(|i| i.agent.clone())
+                    .collect();
+                still_pending.sort();
+                assert_eq!(still_pending, owners[approved_count..], "{label}");
+                let mut ran = entries(&executed);
+                ran.sort();
+                assert_eq!(ran, owners[..approved_count], "{label}");
+                assert_eq!(
+                    resumed.final_output_text().as_deref(),
+                    (approved_count == owners.len()).then_some("done"),
+                    "{label}"
+                );
+            }
+        }
+    }
+}

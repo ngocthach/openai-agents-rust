@@ -28,6 +28,8 @@ from agents.run_state import RunState
 from agents.testing import ModelStep, ScriptedModel, assistant_message
 from agents.tracing import set_trace_processors
 
+from generate import EchoServer
+
 set_trace_processors([])
 
 RUST_DIR = Path(__file__).resolve().parent / "rust"
@@ -251,6 +253,41 @@ async def reject_tampered_arguments() -> None:
     print("ok  tampered arguments did not execute the tool")
 
 
+async def resume_mcp_policy() -> None:
+    """Python accepts the definition digest Rust wrote, asks per call, and runs the tool once."""
+    calls: list[str] = []
+
+    class CountingServer(EchoServer):
+        async def call_tool(self, tool_name, arguments, meta=None):
+            calls.append(tool_name)
+            return await super().call_tool(tool_name, arguments, meta)
+
+    model = ScriptedModel(
+        [ModelStep(output=[assistant_message("done", item_id="msg_rust_mcp_1")])]
+    )
+    agent = Agent(
+        name="agent",
+        mcp_servers=[CountingServer()],
+        mcp_config={"tool_needs_approval": True},
+        model=model,
+    )
+    data = load("rust_mcp_policy_interrupted.json")
+    check(data["$schemaVersion"] == "1.27", f"schema {data['$schemaVersion']!r}")
+    state = await RunState.from_json(agent, data)
+    item = state.get_interruptions()[0]
+    try:
+        state.approve(item, always_approve=True)
+    except UserError as error:
+        check("per-call" in str(error), f"unexpected refusal: {error!r}")
+    else:
+        raise AssertionError("a persistent approval was accepted")
+    state.approve(item)
+    result = await Runner.run(agent, state)
+    check(calls == ["echo"], f"tool calls: {calls!r}")
+    check(result.final_output == "done", f"unexpected {result.final_output!r}")
+    print("ok  rust_mcp_policy_interrupted.json -> approved per call, tool ran once")
+
+
 async def main() -> None:
     await resume_interrupted_approval()
     await resume_mixed_batch()
@@ -258,6 +295,7 @@ async def main() -> None:
     await reject_tampered_arguments()
     await load_completed()
     await load_handoff()
+    await resume_mcp_policy()
     print("all Rust-written snapshots resumed by the Python SDK")
 
 

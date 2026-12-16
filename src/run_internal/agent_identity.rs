@@ -36,6 +36,46 @@ pub(crate) fn iter_agent_graph<C>(start: &Arc<Agent<C>>) -> Vec<Arc<Agent<C>>> {
     out
 }
 
+/// Names of the agents that the graph's agents run as tools, however deeply nested. Their
+/// approvals are recorded in the parent run, so a restored decision may name one of them as
+/// its owner.
+pub(crate) fn agent_tool_agent_names<C>(start: &Arc<Agent<C>>) -> HashSet<String> {
+    iter_agent_graph(start)
+        .iter()
+        .flat_map(|agent| agent_tool_names(agent))
+        .collect()
+}
+
+/// `agent`'s name plus every agent its runs can reach: handoff targets and, through agent
+/// tools, the agents those run.
+pub(crate) fn reachable_agent_names<C>(agent: &Agent<C>) -> Vec<String> {
+    let mut names = vec![agent.name.clone()];
+    names.extend(agent_tool_names(agent));
+    for handoff in &agent.handoffs {
+        if let Some(target) = handoff.agent.as_ref() {
+            for reached in iter_agent_graph(target) {
+                names.push(reached.name.clone());
+                names.extend(agent_tool_names(&reached));
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn agent_tool_names<C>(agent: &Agent<C>) -> Vec<String> {
+    agent
+        .tools
+        .iter()
+        .filter_map(|tool| match tool {
+            Tool::Function(f) if f.is_agent_tool => Some(f.agent_tool_graph.iter().cloned()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
 fn tool_signature<C>(tool: &Tool<C>) -> String {
     let namespace = match tool {
         Tool::Function(f) => f.namespace.clone(),

@@ -9,7 +9,7 @@ Usage::
 
     uv venv pyenv
     uv pip install --python ./pyenv/bin/python -e /path/to/openai-agents-python
-    ./pyenv/bin/python tests/fixtures/python_run_state/generate.py
+    ./pyenv/bin/python tests/fixtures/python_run_state/generate.py [fixture.json ...]
 
 Every fixture is deterministic: fixed call ids, item ids, response ids, trace id and group
 id, so a regeneration that changes nothing produces a byte-identical file.
@@ -19,8 +19,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from pathlib import Path
 from typing import Any
+
+from mcp.types import CallToolResult, GetPromptResult, ListPromptsResult, TextContent
+from mcp.types import Tool as MCPTool
 
 from agents import (
     Agent,
@@ -33,6 +37,7 @@ from agents import (
     input_guardrail,
     output_guardrail,
 )
+from agents.mcp import MCPServer
 from agents.testing import ModelStep, ScriptedModel, assistant_message, function_call
 from agents.tracing import set_trace_processors
 from agents.usage import Usage
@@ -305,6 +310,71 @@ async def mixed_batch_run() -> dict[str, Any]:
     return result.to_state().to_json()
 
 
+class EchoServer(MCPServer):
+    """A local MCP server listing one `echo` tool, as the Rust tests' mock server lists it."""
+
+    def __init__(self) -> None:
+        super().__init__(use_structured_content=False)
+
+    @property
+    def name(self) -> str:
+        return "approvals"
+
+    async def connect(self) -> None:
+        pass
+
+    async def cleanup(self) -> None:
+        pass
+
+    async def list_tools(self, run_context=None, agent=None) -> list[MCPTool]:
+        return [
+            MCPTool(
+                name="echo",
+                description="Echo",
+                inputSchema={"type": "object", "properties": {"text": {"type": "string"}}},
+            )
+        ]
+
+    async def call_tool(self, tool_name, arguments, meta=None) -> CallToolResult:
+        return CallToolResult(content=[TextContent(type="text", text="echoed")])
+
+    async def list_prompts(self, run_context=None, agent=None) -> ListPromptsResult:
+        return ListPromptsResult(prompts=[])
+
+    async def get_prompt(self, name, arguments=None) -> GetPromptResult:
+        raise NotImplementedError
+
+
+async def mcp_policy_interrupted_run() -> dict[str, Any]:
+    """A run stopped by a local MCP tool call the agent's `tool_needs_approval` policy holds."""
+    model = ScriptedModel(
+        [
+            ModelStep(
+                output=[
+                    function_call(
+                        "echo",
+                        {"text": "hi"},
+                        call_id="call_echo_1",
+                        item_id="fc_echo_1",
+                    )
+                ],
+                usage=usage(),
+                response_id="resp_mcp_policy_1",
+            )
+        ]
+    )
+    agent = Agent(
+        name="agent",
+        mcp_servers=[EchoServer()],
+        mcp_config={"tool_needs_approval": True},
+        model=model,
+    )
+    result = await Runner.run(agent, "call echo", run_config=run_config())
+    assert result.interruptions, "expected an approval interruption"
+    model.assert_complete()
+    return result.to_state().to_json()
+
+
 FIXTURES = {
     "completed.json": completed_run,
     "interrupted_approval.json": interrupted_run,
@@ -312,11 +382,16 @@ FIXTURES = {
     "usage_guardrails.json": guardrails_run,
     "second_turn_interrupted.json": second_turn_interrupted_run,
     "mixed_batch_interrupted.json": mixed_batch_run,
+    "mcp_policy_interrupted.json": mcp_policy_interrupted_run,
 }
 
 
 async def main() -> None:
+    # Fixture names on the command line regenerate only those.
+    selected = set(sys.argv[1:]) or set(FIXTURES)
     for name, builder in FIXTURES.items():
+        if name not in selected:
+            continue
         payload = await builder()
         path = OUT_DIR / name
         path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")

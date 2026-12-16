@@ -10,7 +10,7 @@
 //!
 //! [`SandboxSession::extract`]: crate::sandbox::SandboxSession::extract
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -324,9 +324,10 @@ pub fn validate_tar_members(
         .iter()
         .map(|path| normalize_rel(path))
         .collect();
-    let mut members_by_rel: BTreeMap<PathBuf, &TarMember> = BTreeMap::new();
-    let mut symlink_rel: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut accepted: Vec<(&TarMember, PathBuf)> = Vec::new();
+    let mut path_ids = PathIds::default();
+    let mut members_by_id: HashMap<usize, &TarMember> = HashMap::new();
+    let mut symlink_ids: HashSet<usize> = HashSet::new();
+    let mut accepted: Vec<(&TarMember, PathBuf, Vec<usize>)> = Vec::new();
     let mut member_count: u64 = 0;
     let mut extracted_bytes: u64 = 0;
 
@@ -368,7 +369,9 @@ pub fn validate_tar_members(
             check_extracted_bytes(extracted_bytes, &member.name, options.limits.as_ref())?;
         }
 
-        if let Some(previous) = members_by_rel.get(&rel)
+        let ids = path_ids.of(&rel);
+        let id = ids.last().copied().unwrap_or(0);
+        if let Some(previous) = members_by_id.get(&id)
             && !(previous.kind == ArchiveMemberKind::Directory
                 && member.kind == ArchiveMemberKind::Directory)
         {
@@ -377,7 +380,7 @@ pub fn validate_tar_members(
                 format!("duplicate archive path: {}", posix_display(&rel)),
             ));
         }
-        members_by_rel.insert(rel.clone(), member);
+        members_by_id.insert(id, member);
 
         if member.kind == ArchiveMemberKind::Symlink {
             if !options.allow_external_symlink_targets {
@@ -389,36 +392,73 @@ pub fn validate_tar_members(
                     format!("symlink member not allowed: {}", posix_display(&rel)),
                 ));
             }
-            symlink_rel.insert(rel.clone());
+            symlink_ids.insert(id);
         }
-        accepted.push((member, rel));
+        accepted.push((member, rel, ids));
     }
 
-    for (member, rel) in &accepted {
-        for parent in strict_parents(rel) {
-            if symlink_rel.contains(&parent) {
-                return Err(unsafe_tar_member(
-                    &member.name,
-                    format!(
-                        "archive path descends through symlink: {}",
-                        posix_display(&parent)
-                    ),
-                ));
-            }
-            if let Some(parent_member) = members_by_rel.get(&parent)
-                && parent_member.kind != ArchiveMemberKind::Directory
+    for (member, rel, ids) in &accepted {
+        for (depth, parent) in strict_parent_ids(ids) {
+            let reason = if symlink_ids.contains(&parent) {
+                "symlink"
+            } else if members_by_id
+                .get(&parent)
+                .is_some_and(|parent| parent.kind != ArchiveMemberKind::Directory)
             {
-                return Err(unsafe_tar_member(
-                    &member.name,
-                    format!(
-                        "archive path descends through non-directory: {}",
-                        posix_display(&parent)
-                    ),
-                ));
-            }
+                "non-directory"
+            } else {
+                continue;
+            };
+            return Err(unsafe_tar_member(
+                &member.name,
+                format!(
+                    "archive path descends through {reason}: {}",
+                    posix_display(&ancestor_at(rel, depth))
+                ),
+            ));
         }
     }
     Ok(())
+}
+
+/// Interned ids of relative-path prefixes, so a path's ancestors are found by hashing each
+/// component once instead of rebuilding and hashing every ancestor path (quadratic in depth).
+#[derive(Default)]
+struct PathIds {
+    by_component: HashMap<(usize, std::ffi::OsString), usize>,
+}
+
+impl PathIds {
+    /// The id of each prefix of `rel`, shortest first; the last is `rel`'s own id. The empty
+    /// path is id 0.
+    fn of(&mut self, rel: &Path) -> Vec<usize> {
+        let mut id = 0;
+        rel.components()
+            .map(|component| {
+                let next = self.by_component.len() + 1;
+                id = *self
+                    .by_component
+                    .entry((id, component.as_os_str().to_os_string()))
+                    .or_insert(next);
+                id
+            })
+            .collect()
+    }
+}
+
+/// The ids of a path's strict ancestors, nearest first, with how many components each keeps.
+fn strict_parent_ids(ids: &[usize]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let parents = ids.len().saturating_sub(1);
+    ids[..parents]
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(index, id)| (index + 1, *id))
+}
+
+/// The first `depth` components of `rel`.
+fn ancestor_at(rel: &Path, depth: usize) -> PathBuf {
+    rel.components().take(depth).collect()
 }
 
 /// Validate raw tar bytes with the shared safe-tar policy. Mirrors `validate_tar_bytes`.
@@ -433,6 +473,71 @@ pub fn validate_tar_bytes(raw: &[u8], options: &TarValidationOptions) -> Sandbox
 /// not something the SDK can see, so the decision is made here instead.
 pub fn validate_hydrate_archive(archive: &[u8]) -> SandboxResult<()> {
     validate_tar_bytes(archive, &TarValidationOptions::hydrate())
+}
+
+/// Clear the setuid and setgid bits of every regular file in a validated workspace archive,
+/// before a backend unpacks it as a user that could honour them.
+///
+/// Mirrors Python's `prepare_tar_bytes_for_hydration`. Ownership and ordinary modes (executable,
+/// group-write) are kept, and directories keep their setgid and sticky bits, which carry
+/// workspace semantics. Only the mode field and checksum of an affected header change, so sparse
+/// maps and PAX records stay byte-for-byte; a gzipped archive is recompressed. An archive with
+/// no such bits is returned as given.
+pub fn prepare_tar_bytes_for_hydration(raw: &[u8]) -> SandboxResult<std::borrow::Cow<'_, [u8]>> {
+    use std::borrow::Cow;
+
+    const PRIVILEGE_BITS: u32 = 0o6000;
+    let gzipped = raw.starts_with(&[0x1f, 0x8b]);
+    let tar_bytes: Cow<'_, [u8]> = if gzipped {
+        let mut expanded = Vec::new();
+        flate2::read::GzDecoder::new(raw)
+            .read_to_end(&mut expanded)
+            .map_err(invalid_tar_stream)?;
+        Cow::Owned(expanded)
+    } else {
+        Cow::Borrowed(raw)
+    };
+    let mut edits: Vec<(usize, u32)> = Vec::new();
+    {
+        let mut archive = tar::Archive::new(&tar_bytes[..]);
+        for entry in archive.entries().map_err(invalid_tar_stream)? {
+            let entry = entry.map_err(invalid_tar_stream)?;
+            let header = entry.header();
+            let regular = matches!(
+                header.entry_type(),
+                tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::GNUSparse
+            );
+            if !regular {
+                continue;
+            }
+            let mode = header.mode().map_err(invalid_tar_stream)?;
+            if mode & PRIVILEGE_BITS != 0 {
+                // The entry's own header, after any GNU long-name or PAX extension blocks.
+                let position = usize::try_from(entry.raw_header_position())
+                    .map_err(|_| invalid_tar_stream("tar header offset out of range"))?;
+                edits.push((position, mode & !PRIVILEGE_BITS));
+            }
+        }
+    }
+    if edits.is_empty() {
+        return Ok(Cow::Borrowed(raw));
+    }
+    let mut tar_bytes = tar_bytes.into_owned();
+    for (position, mode) in edits {
+        let block = tar_bytes
+            .get_mut(position..position + 512)
+            .ok_or_else(|| invalid_tar_stream("truncated tar header"))?;
+        block[100..108].copy_from_slice(format!("{mode:07o}\0").as_bytes());
+        block[148..156].fill(b' ');
+        let checksum: u32 = block.iter().map(|byte| u32::from(*byte)).sum();
+        block[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+    }
+    if !gzipped {
+        return Ok(Cow::Owned(tar_bytes));
+    }
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, &tar_bytes).map_err(invalid_tar_stream)?;
+    Ok(Cow::Owned(encoder.finish().map_err(invalid_tar_stream)?))
 }
 
 /// Rewrite the absolute symlink targets of a freshly captured workspace archive as targets
@@ -524,6 +629,9 @@ const MAX_SYMLINK_HOPS: usize = 40;
 /// follows only the archive's own relative links, which restore verbatim. Every other component
 /// must be established by the archive itself — hydration extracts into an existing root, so a
 /// component the archive does not create may already be a symlink in the destination.
+///
+/// The target must end at a regular file. A directory (or root) target stays absolute, because
+/// another relative link could traverse it before a parent step.
 fn archive_target_stays_under(
     inventory: &BTreeMap<String, &TarMember>,
     link_rel: &str,
@@ -575,7 +683,10 @@ fn archive_target_stays_under(
         }
         resolved.push(part);
     }
-    true
+    !resolved.is_empty()
+        && inventory
+            .get(&resolved.join("/"))
+            .is_some_and(|member| member.kind == ArchiveMemberKind::Regular)
 }
 
 /// Copy `raw` member by member, replacing the link target of every member named in `rebased`.
@@ -901,6 +1012,109 @@ pub fn validated_tar_entries(
     Ok(entries)
 }
 
+/// Refuse a zip whose central directory lists more extractable members than
+/// [`SandboxArchiveLimits::max_members`] before the zip reader indexes it.
+///
+/// The reader builds an entry for every directory record up front, and a directory can hold a
+/// record for every 46 bytes of input, so the member limit has to hold while the index is read,
+/// as Python's `_MemberLimitedZipFile` makes it. The end record is found the way the reader finds
+/// it: backwards from the end of the input, falling back to an earlier candidate only when a
+/// later one does not describe a readable directory. Records are counted and checked in
+/// directory order, so the first unsafe member or the member past the limit is reported, as
+/// during Python's index read.
+fn check_zip_directory_members(
+    raw: &[u8],
+    limits: Option<&SandboxArchiveLimits>,
+) -> SandboxResult<()> {
+    if limits.and_then(|limits| limits.max_members).is_none() {
+        return Ok(());
+    }
+    // The end record is 22 bytes, followed by a comment of at most 64 KiB.
+    let window_start = raw.len().saturating_sub(22 + 4 + (1 << 16));
+    let mut search_end = raw.len();
+    while let Some(found) = raw[window_start..search_end]
+        .windows(4)
+        .rposition(|bytes| bytes == b"PK\x05\x06")
+    {
+        let end_record = window_start + found;
+        if walk_zip_directory(raw, end_record, limits)? {
+            return Ok(());
+        }
+        search_end = end_record;
+    }
+    Ok(())
+}
+
+/// Count the members of the directory the end record at `end_record` describes. Returns whether
+/// the directory was readable to its declared end; a malformed one is left to the zip reader.
+fn walk_zip_directory(
+    raw: &[u8],
+    end_record: usize,
+    limits: Option<&SandboxArchiveLimits>,
+) -> SandboxResult<bool> {
+    let u16_at = |at: usize| {
+        raw.get(at..at + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let u32_at = |at: usize| {
+        raw.get(at..at + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let u64_at = |at: usize| {
+        raw.get(at..at + 8)
+            .map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")))
+    };
+    let (Some(entries), Some(size)) = (u16_at(end_record + 10), u32_at(end_record + 12)) else {
+        return Ok(false);
+    };
+    let (mut entries, mut size, mut directory_end) =
+        (u64::from(entries), u64::from(size), end_record);
+    // A ZIP64 archive puts its locator just before the end record and its ZIP64 end record
+    // just before that, as Python's `_EndRecData64` reads them.
+    if let Some(locator) = end_record.checked_sub(20)
+        && raw.get(locator..locator + 4) == Some(b"PK\x06\x07")
+        && let Some(end64) = locator.checked_sub(56)
+        && raw.get(end64..end64 + 4) == Some(b"PK\x06\x06")
+    {
+        let (Some(total), Some(size64)) = (u64_at(end64 + 32), u64_at(end64 + 40)) else {
+            return Ok(false);
+        };
+        (entries, size, directory_end) = (total, size64, end64);
+    }
+    let Some(mut at) = usize::try_from(size)
+        .ok()
+        .and_then(|size| directory_end.checked_sub(size))
+    else {
+        return Ok(false);
+    };
+    let mut retained: u64 = 0;
+    for _ in 0..entries {
+        let Some(header) = raw.get(at..at + 46).filter(|_| at + 46 <= directory_end) else {
+            return Ok(false);
+        };
+        if &header[..4] != b"PK\x01\x02" {
+            return Ok(false);
+        }
+        let field =
+            |offset: usize| usize::from(u16::from_le_bytes([header[offset], header[offset + 1]]));
+        let name_start = at + 46;
+        let next = name_start + field(28) + field(30) + field(32);
+        if next > directory_end {
+            return Ok(false);
+        }
+        let name = String::from_utf8_lossy(&raw[name_start..name_start + field(28)]);
+        // Unix-made records keep the file mode in the high half of the external attributes.
+        let external = u32::from_le_bytes([header[38], header[39], header[40], header[41]]);
+        let unix_mode = (header[5] == 3).then_some(external >> 16);
+        if safe_zip_member_rel_path(&name, unix_mode)?.is_some() {
+            retained += 1;
+            check_member_count(retained, &name, limits)?;
+        }
+        at = next;
+    }
+    Ok(true)
+}
+
 /// Validate a zip archive and decode every member it extracts.
 ///
 /// Mirrors Python's `validate_zipfile` plus `WorkspaceArchiveExtractor.extract_zip_archive`.
@@ -908,10 +1122,12 @@ pub fn validated_zip_entries(
     raw: &[u8],
     limits: Option<&SandboxArchiveLimits>,
 ) -> SandboxResult<Vec<ArchiveEntry>> {
+    check_zip_directory_members(raw, limits)?;
     let mut archive =
         zip::ZipArchive::new(std::io::Cursor::new(raw)).map_err(invalid_zip_stream)?;
-    let mut members_by_rel: BTreeMap<PathBuf, bool> = BTreeMap::new();
-    let mut accepted: Vec<(usize, String, PathBuf, bool)> = Vec::new();
+    let mut path_ids = PathIds::default();
+    let mut members_by_id: HashMap<usize, bool> = HashMap::new();
+    let mut accepted: Vec<(usize, String, PathBuf, bool, Vec<usize>)> = Vec::new();
     let mut extracted_bytes: u64 = 0;
 
     for index in 0..archive.len() {
@@ -934,7 +1150,9 @@ pub fn validated_zip_entries(
         extracted_bytes = extracted_bytes.saturating_add(size);
         check_extracted_bytes(extracted_bytes, &name, limits)?;
 
-        if let Some(previous_is_dir) = members_by_rel.get(&rel_path)
+        let ids = path_ids.of(&rel_path);
+        let id = ids.last().copied().unwrap_or(0);
+        if let Some(previous_is_dir) = members_by_id.get(&id)
             && !(*previous_is_dir && is_dir)
         {
             return Err(unsafe_zip_member(
@@ -942,18 +1160,18 @@ pub fn validated_zip_entries(
                 format!("duplicate archive path: {}", posix_display(&rel_path)),
             ));
         }
-        members_by_rel.insert(rel_path.clone(), is_dir);
-        accepted.push((index, name, rel_path, is_dir));
+        members_by_id.insert(id, is_dir);
+        accepted.push((index, name, rel_path, is_dir, ids));
     }
 
-    for (_, name, rel_path, _) in &accepted {
-        for parent in strict_parents(rel_path) {
-            if members_by_rel.get(&parent) == Some(&false) {
+    for (_, name, rel_path, _, ids) in &accepted {
+        for (depth, parent) in strict_parent_ids(ids) {
+            if members_by_id.get(&parent) == Some(&false) {
                 return Err(unsafe_zip_member(
                     name,
                     format!(
                         "archive path descends through non-directory: {}",
-                        posix_display(&parent)
+                        posix_display(&ancestor_at(rel_path, depth))
                     ),
                 ));
             }
@@ -961,7 +1179,7 @@ pub fn validated_zip_entries(
     }
 
     let mut entries = Vec::new();
-    for (index, _, rel_path, is_dir) in accepted {
+    for (index, _, rel_path, is_dir, _) in accepted {
         if is_dir {
             entries.push(ArchiveEntry {
                 rel_path,
@@ -1414,15 +1632,6 @@ fn posix_display(path: &Path) -> String {
         .join("/")
 }
 
-/// Every strict ancestor of `rel`, nearest first, excluding the empty root.
-fn strict_parents(rel: &Path) -> Vec<PathBuf> {
-    rel.ancestors()
-        .skip(1)
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .collect()
-}
-
 /// Mirrors Python's `_normalize_rel`.
 fn normalize_rel(prefix: &str) -> PathBuf {
     rel_path_from_parts(&posix_parts(prefix))
@@ -1451,6 +1660,175 @@ fn tar_member_rel_variants(member_name: &str, root_name: Option<&str>) -> Vec<Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `one.txt` and `two.txt` (plus a `./` root record in the `root` variants), written by
+    /// Python's `zipfile`; the ZIP64 variants were written with `ZIP64_LIMIT = 0`, so they carry
+    /// real ZIP64 end records, and the prefixed ones start with 14 unrelated bytes.
+    const ZIP_VARIANTS: [(&str, &str); 8] = [
+        (
+            "ordinary",
+            "UEsDBBQAAAAAAMd7kF2379yDAQAAAAEAAAAHAAAAb25lLnR4dDFQSwMEFAAAAAAAx3uQXQ2+1RoBAAAAAQAAAAcAAAB0d28udHh0MlBLAQIUAxQAAAAAAMd7kF2379yDAQAAAAEAAAAHAAAAAAAAAAAAAACAAQAAAABvbmUudHh0UEsBAhQDFAAAAAAAx3uQXQ2+1RoBAAAAAQAAAAcAAAAAAAAAAAAAAIABJgAAAHR3by50eHRQSwUGAAAAAAIAAgBqAAAATAAAAAAA",
+        ),
+        (
+            "comment",
+            "UEsDBBQAAAAAAMd7kF2379yDAQAAAAEAAAAHAAAAb25lLnR4dDFQSwMEFAAAAAAAx3uQXQ2+1RoBAAAAAQAAAAcAAAB0d28udHh0MlBLAQIUAxQAAAAAAMd7kF2379yDAQAAAAEAAAAHAAAAAAAAAAAAAACAAQAAAABvbmUudHh0UEsBAhQDFAAAAAAAx3uQXQ2+1RoBAAAAAQAAAAcAAAAAAAAAAAAAAIABJgAAAHR3by50eHRQSwUGAAAAAAIAAgBqAAAATAAAABgAb3JkaW5hcnkgYXJjaGl2ZSBjb21tZW50",
+        ),
+        (
+            "prefixed",
+            "Zml4dHVyZSBwcmVmaXhQSwMEFAAAAAAAx3uQXbfv3IMBAAAAAQAAAAcAAABvbmUudHh0MVBLAwQUAAAAAADHe5BdDb7VGgEAAAABAAAABwAAAHR3by50eHQyUEsBAhQDFAAAAAAAx3uQXbfv3IMBAAAAAQAAAAcAAAAAAAAAAAAAAIABAAAAAG9uZS50eHRQSwECFAMUAAAAAADHe5BdDb7VGgEAAAABAAAABwAAAAAAAAAAAAAAgAEmAAAAdHdvLnR4dFBLBQYAAAAAAgACAGoAAABMAAAAAAA=",
+        ),
+        (
+            "zip64",
+            "UEsDBC0AAAAAAMd7kF2379yD//////////8HABQAb25lLnR4dAEAEAABAAAAAAAAAAEAAAAAAAAAMVBLAwQtAAAAAADHe5BdDb7VGv//////////BwAUAHR3by50eHQBABAAAQAAAAAAAAABAAAAAAAAADJQSwECLQMtAAAAAADHe5Bdt+/cg///////////BwAUAAAAAAAAAAAAgAEAAAAAb25lLnR4dAEAEAABAAAAAAAAAAEAAAAAAAAAUEsBAi0DLQAAAAAAx3uQXQ2+1Rr//////////wcAHAAAAAAAAAAAAIAB/////3R3by50eHQBABgAAQAAAAAAAAABAAAAAAAAADoAAAAAAAAAUEsGBiwAAAAAAAAALQAtAAAAAAAAAAAAAgAAAAAAAAACAAAAAAAAAJoAAAAAAAAAdAAAAAAAAABQSwYHAAAAAA4BAAAAAAAAAQAAAFBLBQYAAAAAAgACAJoAAAB0AAAAAAA=",
+        ),
+        (
+            "prefixed_zip64",
+            "Zml4dHVyZSBwcmVmaXhQSwMELQAAAAAAx3uQXbfv3IP//////////wcAFABvbmUudHh0AQAQAAEAAAAAAAAAAQAAAAAAAAAxUEsDBC0AAAAAAMd7kF0NvtUa//////////8HABQAdHdvLnR4dAEAEAABAAAAAAAAAAEAAAAAAAAAMlBLAQItAy0AAAAAAMd7kF2379yD//////////8HABQAAAAAAAAAAACAAQAAAABvbmUudHh0AQAQAAEAAAAAAAAAAQAAAAAAAABQSwECLQMtAAAAAADHe5BdDb7VGv//////////BwAcAAAAAAAAAAAAgAH/////dHdvLnR4dAEAGAABAAAAAAAAAAEAAAAAAAAAOgAAAAAAAABQSwYGLAAAAAAAAAAtAC0AAAAAAAAAAAACAAAAAAAAAAIAAAAAAAAAmgAAAAAAAAB0AAAAAAAAAFBLBgcAAAAADgEAAAAAAAABAAAAUEsFBgAAAAACAAIAmgAAAHQAAAAAAA==",
+        ),
+        (
+            "root",
+            "UEsDBBQAAAAAAMd7kF0AAAAAAAAAAAAAAAACAAAALi9QSwMEFAAAAAAAx3uQXbfv3IMBAAAAAQAAAAcAAABvbmUudHh0MVBLAwQUAAAAAADHe5BdDb7VGgEAAAABAAAABwAAAHR3by50eHQyUEsBAhQDFAAAAAAAx3uQXQAAAAAAAAAAAAAAAAIAAAAAAAAAAAAQAP1BAAAAAC4vUEsBAhQDFAAAAAAAx3uQXbfv3IMBAAAAAQAAAAcAAAAAAAAAAAAAAIABIAAAAG9uZS50eHRQSwECFAMUAAAAAADHe5BdDb7VGgEAAAABAAAABwAAAAAAAAAAAAAAgAFGAAAAdHdvLnR4dFBLBQYAAAAAAwADAJoAAABsAAAAAAA=",
+        ),
+        (
+            "root_zip64",
+            "UEsDBBQAAAAAAMd7kF0AAAAAAAAAAAAAAAACAAAALi9QSwMELQAAAAAAx3uQXbfv3IP//////////wcAFABvbmUudHh0AQAQAAEAAAAAAAAAAQAAAAAAAAAxUEsDBC0AAAAAAMd7kF0NvtUa//////////8HABQAdHdvLnR4dAEAEAABAAAAAAAAAAEAAAAAAAAAMlBLAQIUAxQAAAAAAMd7kF0AAAAAAAAAAAAAAAACAAAAAAAAAAAAEAD9QQAAAAAuL1BLAQItAy0AAAAAAMd7kF2379yD//////////8HABwAAAAAAAAAAACAAf////9vbmUudHh0AQAYAAEAAAAAAAAAAQAAAAAAAAAgAAAAAAAAAFBLAQItAy0AAAAAAMd7kF0NvtUa//////////8HABwAAAAAAAAAAACAAf////90d28udHh0AQAYAAEAAAAAAAAAAQAAAAAAAABaAAAAAAAAAFBLBgYsAAAAAAAAAC0ALQAAAAAAAAAAAAMAAAAAAAAAAwAAAAAAAADSAAAAAAAAAJQAAAAAAAAAUEsGBwAAAABmAQAAAAAAAAEAAABQSwUGAAAAAAMAAwDSAAAAlAAAAAAA",
+        ),
+        (
+            "root_prefixed_zip64",
+            "Zml4dHVyZSBwcmVmaXhQSwMEFAAAAAAAx3uQXQAAAAAAAAAAAAAAAAIAAAAuL1BLAwQtAAAAAADHe5Bdt+/cg///////////BwAUAG9uZS50eHQBABAAAQAAAAAAAAABAAAAAAAAADFQSwMELQAAAAAAx3uQXQ2+1Rr//////////wcAFAB0d28udHh0AQAQAAEAAAAAAAAAAQAAAAAAAAAyUEsBAhQDFAAAAAAAx3uQXQAAAAAAAAAAAAAAAAIAAAAAAAAAAAAQAP1BAAAAAC4vUEsBAi0DLQAAAAAAx3uQXbfv3IP//////////wcAHAAAAAAAAAAAAIAB/////29uZS50eHQBABgAAQAAAAAAAAABAAAAAAAAACAAAAAAAAAAUEsBAi0DLQAAAAAAx3uQXQ2+1Rr//////////wcAHAAAAAAAAAAAAIAB/////3R3by50eHQBABgAAQAAAAAAAAABAAAAAAAAAFoAAAAAAAAAUEsGBiwAAAAAAAAALQAtAAAAAAAAAAAAAwAAAAAAAAADAAAAAAAAANIAAAAAAAAAlAAAAAAAAABQSwYHAAAAAGYBAAAAAAAAAQAAAFBLBQYAAAAAAwADANIAAACUAAAAAAA=",
+        ),
+    ];
+
+    fn limits(max_members: u64) -> SandboxArchiveLimits {
+        SandboxArchiveLimits {
+            max_input_bytes: None,
+            max_extracted_bytes: None,
+            max_members: Some(max_members),
+        }
+    }
+
+    /// `test_extract_zip_member_limit_preserves_valid_variants`, read by the directory pre-scan:
+    /// every variant is within a limit of two and past a limit of one, so the scan found and
+    /// read each directory itself rather than falling back to the zip reader.
+    #[test]
+    fn the_directory_scan_reads_every_zip_layout() {
+        use base64::Engine as _;
+        for (variant, encoded) in ZIP_VARIANTS {
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap();
+            check_zip_directory_members(&raw, Some(&limits(2)))
+                .unwrap_or_else(|error| panic!("{variant}: {error:?}"));
+            let error = check_zip_directory_members(&raw, Some(&limits(1))).expect_err(variant);
+            assert_eq!(
+                error.context.get("member").map(String::as_str),
+                Some("two.txt"),
+                "{variant}"
+            );
+            let entries = validated_zip_entries(&raw, Some(&limits(2))).unwrap();
+            assert_eq!(entries.len(), 2, "{variant}");
+        }
+    }
+
+    /// An end record signature inside the archive comment is a stray candidate: the scan falls
+    /// back to the real end record before it, as the zip reader does.
+    #[test]
+    fn the_directory_scan_passes_over_a_stray_end_record() {
+        use std::io::Write as _;
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for name in ["one.txt", "two.txt"] {
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(b"x").unwrap();
+        }
+        writer
+            .set_raw_comment(b"note PK\x05\x06 with a stray signature".to_vec().into())
+            .unwrap();
+        let raw = writer.finish().unwrap().into_inner();
+
+        let error = check_zip_directory_members(&raw, Some(&limits(1))).expect_err("over");
+        assert_eq!(
+            error.context.get("member").map(String::as_str),
+            Some("two.txt")
+        );
+        assert_eq!(
+            validated_zip_entries(&raw, Some(&limits(2))).unwrap().len(),
+            2
+        );
+    }
+
+    /// `test_extract_zip_limit_accepts_only_skipped_roots` and the empty-archive row: root
+    /// records are not members.
+    #[test]
+    fn the_directory_scan_skips_root_records() {
+        use std::io::Write as _;
+        for names in [&[".", "./"][..], &[][..]] {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for name in names {
+                writer
+                    .start_file(*name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                writer.write_all(b"").unwrap();
+            }
+            let raw = writer.finish().unwrap().into_inner();
+            check_zip_directory_members(&raw, Some(&limits(0))).unwrap();
+        }
+    }
+
+    #[test]
+    fn path_ids_intern_each_prefix_once() {
+        let mut ids = PathIds::default();
+        let deep: PathBuf = std::iter::repeat_n("dir", 128)
+            .chain(["empty.txt"])
+            .collect();
+        let deep_ids = ids.of(&deep);
+        // One entry per component: a path's ancestors share the ids of its prefixes.
+        assert_eq!(deep_ids.len(), 129);
+        assert_eq!(ids.by_component.len(), 129);
+        assert_eq!(
+            ids.of(&deep.with_file_name("other.txt"))[..128],
+            deep_ids[..128]
+        );
+        assert_eq!(ids.by_component.len(), 130);
+        let parents: Vec<_> = strict_parent_ids(&deep_ids).collect();
+        assert_eq!(parents.first(), Some(&(128, deep_ids[127])));
+        assert_eq!(parents.last(), Some(&(1, deep_ids[0])));
+        assert_eq!(ancestor_at(&deep, 2), PathBuf::from("dir/dir"));
+    }
+
+    #[test]
+    fn repeated_and_late_directory_entries_are_accepted() {
+        let member = |name: &str, kind| TarMember {
+            name: name.into(),
+            kind,
+            size: 0,
+            link_target: None,
+            mode: 0o644,
+        };
+        let members = [
+            member("nested/first.txt", ArchiveMemberKind::Regular),
+            member("nested", ArchiveMemberKind::Directory),
+            member("./nested/", ArchiveMemberKind::Directory),
+            member("nested/second.txt", ArchiveMemberKind::Regular),
+            member("other/first.txt", ArchiveMemberKind::Regular),
+        ];
+        validate_tar_members(&members, &TarValidationOptions::default()).unwrap();
+        let error = validate_tar_members(
+            &[
+                member("a/b/file", ArchiveMemberKind::Regular),
+                member("a/b", ArchiveMemberKind::Regular),
+            ],
+            &TarValidationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("descends through non-directory: a/b"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn refuses_traversal_absolute_and_link_members() {
@@ -1605,6 +1983,9 @@ mod tests {
         ));
         // Climbing out of the archive root proves nothing.
         assert!(!archive_target_stays_under(&inventory, "bin/x", "../../y"));
+        // Only a regular file is rebased: a directory or the root itself stays absolute.
+        assert!(!archive_target_stays_under(&inventory, "bin/x", "../lib"));
+        assert!(!archive_target_stays_under(&inventory, "bin/x", ".."));
     }
 
     #[test]

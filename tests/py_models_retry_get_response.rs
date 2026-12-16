@@ -109,6 +109,7 @@ fn a_non_retryable_status_gets_no_provider_advice() {
         stream: false,
         previous_response_id: None,
         conversation_id: None,
+        has_hosted_mcp: false,
     });
     assert!(advice.is_none());
 }

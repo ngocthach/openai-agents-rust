@@ -15,7 +15,7 @@ use openai_agents_sdk::result::RunResult;
 use openai_agents_sdk::run::RunOptions;
 use openai_agents_sdk::run_config::RunConfig;
 use openai_agents_sdk::testing::{
-    FakeModel, assistant_message, function_call, function_call_with_id,
+    FakeModel, assistant_message, assistant_message_with_id, function_call, function_call_with_id,
 };
 use openai_agents_sdk::tool::FunctionTool;
 use openai_agents_sdk::{Agent, AgentsError, RunState, Runner};
@@ -156,74 +156,95 @@ async fn identical_messages_across_turns_are_all_kept() {
     }
 }
 
-/// Python: `test_nested_handoff_history_partition_survives_interruption_resume`.
+/// Python: `test_nested_handoff_history_partition_survives_interruption_resume`: resuming the
+/// in-memory state and its JSON round trip sends the final agent the same flattened summary
+/// and replays the same history, streamed or not.
 #[tokio::test]
 async fn nested_history_partition_survives_an_interruption_and_restore() {
     #[derive(Deserialize, JsonSchema)]
     struct NoArgs {}
-    let approval = FunctionTool::new(
-        "approval_tool",
-        "needs approval",
-        |_ctx, _a: NoArgs| async { Ok("approved".to_string()) },
-    )
-    .with_needs_approval(true);
-    let first_model = setup();
-    let second_model = setup();
-    let final_model = setup();
-    final_model.add_turn(vec![text("done")]);
-    let final_agent = Arc::new(Agent::<()>::new("final").with_model_instance(final_model.clone()));
-    let second = Arc::new(
-        Agent::<()>::new("second")
-            .with_model_instance(second_model.clone())
-            .with_tool(approval)
-            .with_handoff(final_agent),
-    );
-    let first = Arc::new(
-        Agent::<()>::new("first")
-            .with_model_instance(first_model.clone())
-            .with_handoff(second),
-    );
-    first_model.add_turn(vec![text("once"), transfer("second")]);
-    second_model.add_turn(vec![function_call_with_id(
-        "approval_tool",
-        "{}",
-        "approval",
-    )]);
-    second_model.add_turn(vec![text("once"), transfer("final")]);
+    for streamed in [false, true] {
+        let approval = FunctionTool::new(
+            "approval_tool",
+            "needs approval",
+            |_ctx, _a: NoArgs| async { Ok("approved".to_string()) },
+        )
+        .with_needs_approval(true);
+        let first_model = setup();
+        let second_model = setup();
+        let final_model = setup();
+        let final_agent =
+            Arc::new(Agent::<()>::new("final").with_model_instance(final_model.clone()));
+        let second = Arc::new(
+            Agent::<()>::new("second")
+                .with_model_instance(second_model.clone())
+                .with_tool(approval)
+                .with_handoff(final_agent),
+        );
+        let first = Arc::new(
+            Agent::<()>::new("first")
+                .with_model_instance(first_model.clone())
+                .with_handoff(second),
+        );
+        first_model.add_turn(vec![text("once"), transfer("second")]);
+        second_model.add_turn(vec![function_call_with_id(
+            "approval_tool",
+            "{}",
+            "approval",
+        )]);
 
-    let config = nested();
-    let interrupted = run_mode(
-        &first,
-        "start",
-        RunOptions::new(()).run_config(config.clone()),
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(interrupted.interruptions.len(), 1);
-    assert_eq!(count(&interrupted.to_input_list(), "once"), 1);
+        let config = nested();
+        let interrupted = run_mode(
+            &first,
+            "start",
+            RunOptions::new(()).run_config(config.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(interrupted.interruptions.len(), 1);
+        assert_eq!(count(&interrupted.to_input_list(), "once"), 1);
 
-    let mut state = interrupted.to_state();
-    assert_eq!(state.nested_history_owned_items.len(), 1);
-    state.approve(&interrupted.interruptions[0], false);
-    let restored = RunState::from_json_str(&state.to_json_string().unwrap()).unwrap();
-    assert_eq!(
-        restored.nested_history_owned_items,
-        state.nested_history_owned_items
-    );
+        let mut state = interrupted.to_state();
+        assert_eq!(state.nested_history_owned_items.len(), 1);
+        state.approve(&interrupted.interruptions[0], false);
+        let restored = RunState::from_json_str(&state.to_json_string().unwrap()).unwrap();
+        assert_eq!(
+            restored.nested_history_owned_items,
+            state.nested_history_owned_items
+        );
 
-    let resumed = run_mode(
-        &first,
-        restored,
-        RunOptions::new(()).run_config(config),
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(resumed.final_output_text().as_deref(), Some("done"));
-    let final_input = final_model.calls().last().unwrap().input.clone();
-    assert_eq!(item_text(&final_input[0]).matches("once").count(), 1);
-    assert_eq!(count(&resumed.to_input_list(), "once"), 2);
+        // Fixed ids, so both resumes send byte-identical inputs.
+        let resume = |checkpoint: RunState| {
+            second_model.add_turn(vec![
+                assistant_message_with_id("once", "msg_resumed_once"),
+                function_call_with_id("transfer_to_final", "{}", "call_resumed_transfer"),
+            ]);
+            final_model.add_turn(vec![assistant_message_with_id("done", "msg_resumed_done")]);
+            let (first, config, final_model) = (first.clone(), config.clone(), final_model.clone());
+            async move {
+                let resumed = run_mode(
+                    &first,
+                    checkpoint,
+                    RunOptions::new(()).run_config(config),
+                    streamed,
+                )
+                .await
+                .unwrap();
+                assert_eq!(resumed.final_output_text().as_deref(), Some("done"));
+                let final_input = final_model.calls().last().unwrap().input.clone();
+                (final_input, resumed.to_input_list())
+            }
+        };
+        let (in_memory_input, in_memory_replay) = resume(state).await;
+        let (restored_input, restored_replay) = resume(restored).await;
+        assert_eq!(restored_input, in_memory_input, "streamed={streamed}");
+        assert_eq!(restored_replay, in_memory_replay, "streamed={streamed}");
+        let summary = item_text(&restored_input[0]);
+        assert!(summary.lines().any(|l| l == "1. user: start"), "{summary}");
+        assert_eq!(summary.matches("once").count(), 1, "{summary}");
+        assert_eq!(count(&restored_replay, "once"), 2, "streamed={streamed}");
+    }
 }
 
 /// Python: `test_public_nested_history_filter_preserves_ownership_after_deepcopy`.

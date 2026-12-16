@@ -510,7 +510,7 @@ pub fn message_to_response(message: &Value, model: &str) -> Value {
             "input_tokens": usage.input_tokens,
             "output_tokens": usage.output_tokens,
             "total_tokens": usage.total_tokens,
-            "input_tokens_details": {"cached_tokens": usage.input_tokens_details.cached_tokens},
+            "input_tokens_details": usage.input_tokens_details.to_python_json(),
             "output_tokens_details": {"reasoning_tokens": 0},
         },
     })
@@ -651,7 +651,7 @@ impl Model for AnthropicMessagesModel {
             Ok(r) => finish_span(&span, r, include_data),
             Err(e) => {
                 record_model_error_on_span(&span, "Error getting response", e, include_data);
-                crate::logger::log_model_action_error("Error getting response", e);
+                crate::logger::log_model_and_tool_action_error("Error getting response", e);
             }
         }
         span.finish();
@@ -675,7 +675,7 @@ impl Model for AnthropicMessagesModel {
             Ok(s) => s,
             Err(e) => {
                 record_model_error_on_span(&span, "Error streaming response", &e, include_data);
-                crate::logger::log_model_action_error("Error streaming response", &e);
+                crate::logger::log_model_and_tool_action_error("Error streaming response", &e);
                 span.finish();
                 return Err(e);
             }
@@ -717,7 +717,10 @@ impl Model for AnthropicMessagesModel {
                                 &e,
                                 include_data,
                             );
-                            crate::logger::log_model_action_error("Error streaming response", &e);
+                            crate::logger::log_model_and_tool_action_error(
+                                "Error streaming response",
+                                &e,
+                            );
                             span.finish();
                             return Some((Err(e), (inner, acc, None, opened, index)));
                         }
@@ -853,7 +856,8 @@ mod tests {
                 {"type": "text", "text": "hello"},
                 {"type": "tool_use", "id": "tu_1", "name": "f", "input": {"a": 1}}
             ],
-            "usage": {"input_tokens": 5, "output_tokens": 7, "cache_read_input_tokens": 2}
+            "usage": {"input_tokens": 5, "output_tokens": 7, "cache_read_input_tokens": 2,
+                      "cache_creation_input_tokens": 3}
         });
         let response = message_to_response(&message, "claude-sonnet-4-5");
         let output = response["output"].as_array().unwrap();
@@ -869,12 +873,11 @@ mod tests {
         assert_eq!(output[1]["content"][0]["text"], "hello");
         assert_eq!(output[2]["type"], "function_call");
         assert_eq!(output[2]["arguments"], "{\"a\":1}");
-        assert_eq!(response["usage"]["input_tokens"], 7);
-        assert_eq!(response["usage"]["total_tokens"], 14);
-        assert_eq!(
-            response["usage"]["input_tokens_details"]["cached_tokens"],
-            2
-        );
+        assert_eq!(response["usage"]["input_tokens"], 10);
+        assert_eq!(response["usage"]["total_tokens"], 17);
+        let details = &response["usage"]["input_tokens_details"];
+        assert_eq!(details["cached_tokens"], 2);
+        assert_eq!(details["cache_write_tokens"], 3);
     }
 
     #[test]

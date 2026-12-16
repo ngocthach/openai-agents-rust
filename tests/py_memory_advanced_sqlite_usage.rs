@@ -1098,3 +1098,23 @@ async fn child_column_casing_does_not_matter() {
             .unwrap_or_else(|e| panic!("create_tables={create_tables}: {e}"));
     }
 }
+
+#[tokio::test]
+async fn stored_input_details_have_the_python_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    let (session, path) = file_session(&dir, "details_shape");
+    session.add_items(vec![user("hello")]).await.unwrap();
+    session.store_run_usage(&usage_data()).await.unwrap();
+    let stored: String = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT input_tokens_details FROM turn_usage", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&stored).unwrap(),
+        json!({"cached_tokens": 10, "cache_write_tokens": 0, "cache_write_tokens_details": null})
+    );
+    let read = session.get_turn_usage(Some(1), None).await.unwrap();
+    assert_eq!(read[0].input_tokens_details.cached_tokens, 10);
+}

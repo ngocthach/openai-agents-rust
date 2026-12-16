@@ -797,3 +797,27 @@ async fn a_negative_retry_budget_retries_forever() {
     assert_eq!(out["content"][0]["text"], "echoed");
     unlimited.cleanup().await.unwrap();
 }
+
+/// Python's `test_stdio_disconnect_note_preserves_exception_after_retries`: when the stdio server
+/// process exits, every later request says the connection was lost rather than failing
+/// opaquely.
+#[tokio::test]
+async fn a_stdio_server_that_exits_is_reported_as_a_lost_connection() {
+    let Some(server) = server("stdio") else {
+        return;
+    };
+    server.connect().await.unwrap();
+
+    let call = server.call_tool("exit", None).await.unwrap_err();
+    let list = server.list_tools().await.unwrap_err();
+
+    assert_eq!(
+        call.to_string(),
+        "Failed to call tool 'exit' on MCP server 'stdio': Connection lost. The server may have disconnected."
+    );
+    assert_eq!(
+        list.to_string(),
+        "Failed to list tools from MCP server 'stdio': Connection lost. The server may have disconnected."
+    );
+    server.cleanup().await.ok();
+}

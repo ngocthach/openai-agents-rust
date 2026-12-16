@@ -329,18 +329,21 @@ fn lifecycle_patch_operations() -> Vec<ApplyPatchOperation> {
             path: "inline.txt".into(),
             diff: Some("@@\n-inline file v1\n+inline file v2\n".into()),
             move_to: None,
+            call_id: None,
         },
         ApplyPatchOperation {
             op_type: ApplyPatchOperationType::CreateFile,
             path: "created_by_patch.txt".into(),
             diff: Some("+created by patch\n".into()),
             move_to: None,
+            call_id: None,
         },
         ApplyPatchOperation {
             op_type: ApplyPatchOperationType::DeleteFile,
             path: "delete_me.txt".into(),
             diff: None,
             move_to: None,
+            call_id: None,
         },
     ]
 }
@@ -393,6 +396,7 @@ async fn assert_patch_blocked(session: &Session, path: &str) -> Result<(), Agent
         path: path.to_string(),
         diff: Some("+outside patch\n".into()),
         move_to: None,
+        call_id: None,
     };
     match editor.create_file(&operation).await {
         Err(error)

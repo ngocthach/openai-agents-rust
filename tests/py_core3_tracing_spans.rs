@@ -36,6 +36,7 @@ fn generation_with_id(id: &str) -> Span {
         model: None,
         model_config: None,
         usage: None,
+        tools: None,
     })
     .span_id(id)
     .build()

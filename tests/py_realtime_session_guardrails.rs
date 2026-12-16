@@ -975,6 +975,119 @@ async fn turn_ended_clears_guardrail_state() {
     drop(session);
 }
 
+/// Port of `test_turn_end_checks_only_unchecked_output`: output below the next debounce
+/// threshold is checked once, when its response's turn ends; text a run already covered is not
+/// checked again.
+#[tokio::test]
+async fn turn_end_checks_only_unchecked_output() {
+    type Delta = fn(&str, &str, &str) -> RealtimeModelEvent;
+    /// Case id, the deltas sent, the texts checked before and after the turn ends.
+    type Case = (
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+    let cases: [Case; 3] = [
+        ("below_threshold", &["123456789"], &[], &["123456789"]),
+        (
+            "exact_threshold",
+            &["1234567890"],
+            &["1234567890"],
+            &["1234567890"],
+        ),
+        (
+            "unchecked_tail",
+            &["1234567890", "x"],
+            &["1234567890"],
+            &["1234567890", "1234567890x"],
+        ),
+    ];
+    for delta in [transcript as Delta, text_delta as Delta] {
+        for (id, chunks, before_end, after_end) in cases {
+            let texts = Arc::new(Mutex::new(Vec::new()));
+            let model = Arc::new(FakeRealtimeModel::new());
+            let agent = RealtimeAgent::<()>::new("source")
+                .with_output_guardrail(recording_safe(texts.clone()))
+                .into_arc();
+            let session = start(model.clone(), agent, run_config(10, vec![])).await;
+
+            model.emit(turn_started(Some("response_1")));
+            for chunk in chunks {
+                model.emit(delta("item_1", chunk, "response_1"));
+                settle().await;
+            }
+            assert_eq!(*texts.lock().unwrap(), before_end.to_vec(), "{id}");
+
+            model.emit(turn_ended(Some("response_1")));
+            settle().await;
+            assert_eq!(*texts.lock().unwrap(), after_end.to_vec(), "{id}");
+
+            // A repeated turn end checks nothing more.
+            model.emit(turn_ended(Some("response_1")));
+            settle().await;
+            assert_eq!(*texts.lock().unwrap(), after_end.to_vec(), "{id}");
+            assert!(messages(&model).is_empty(), "{id}");
+            drop(session);
+        }
+    }
+}
+
+/// Port of `test_late_turn_end_checks_original_snapshot_after_newer_turn_ends`: a response
+/// that ends late is checked with the agent it started with.
+#[tokio::test]
+async fn late_turn_end_checks_the_original_agent() {
+    let checked = Arc::new(Mutex::new(Vec::new()));
+    let guardrail = {
+        let checked = checked.clone();
+        OutputGuardrail::new("check", move |_ctx, agent, output| {
+            let checked = checked.clone();
+            async move {
+                let output = output.as_str().unwrap_or_default().to_string();
+                let tripped = output == "old";
+                checked.lock().unwrap().push((agent.name.clone(), output));
+                Ok(GuardrailFunctionOutput::new(json!({}), tripped))
+            }
+        })
+    };
+    let model = Arc::new(FakeRealtimeModel::new());
+    let source = RealtimeAgent::<()>::new("source")
+        .with_output_guardrail(guardrail.clone())
+        .into_arc();
+    let session = start(model.clone(), source, run_config(10, vec![])).await;
+
+    model.emit(turn_started(Some("response_1")));
+    model.emit(text_delta("item_1", "old", "response_1"));
+    settle().await;
+    session
+        .update_agent(
+            RealtimeAgent::<()>::new("replacement")
+                .with_output_guardrail(guardrail)
+                .into_arc(),
+        )
+        .await
+        .unwrap();
+    model.emit(turn_started(Some("response_2")));
+    model.emit(text_delta("item_2", "new", "response_2"));
+    model.emit(turn_ended(Some("response_2")));
+    settle().await;
+    assert_eq!(
+        *checked.lock().unwrap(),
+        vec![("replacement".to_string(), "new".to_string())]
+    );
+
+    model.emit(turn_ended(Some("response_1")));
+    settle().await;
+    assert_eq!(
+        *checked.lock().unwrap(),
+        vec![
+            ("replacement".to_string(), "new".to_string()),
+            ("source".to_string(), "old".to_string()),
+        ]
+    );
+    drop(session);
+}
+
 #[tokio::test]
 async fn multiple_guardrails_all_triggered() {
     let model = Arc::new(FakeRealtimeModel::new());

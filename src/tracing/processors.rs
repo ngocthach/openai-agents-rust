@@ -40,6 +40,17 @@ pub trait TracingProcessor: Send + Sync + fmt::Debug {
     }
     /// Export everything buffered and wait for completion.
     fn force_flush(&self) {}
+    /// Receive the model's call ID for a function tool the runner is about to run, after
+    /// [`on_span_start`](Self::on_span_start) for its span. Override it to opt in; the default
+    /// ignores it.
+    ///
+    /// Offered by the built-in trace provider even when sensitive trace data is excluded, so
+    /// treat the ID as untrusted and possibly sensitive. It is not added to the span or its
+    /// export. Match calls by span: a guardrail or an approval can still stop the tool, and a
+    /// call that runs after approval gets a new span with the same ID. Manual spans, other kinds
+    /// of tools and runs with tracing disabled are not reported. Port of Python's
+    /// `TracingProcessor.on_function_tool_call_id`.
+    fn on_function_tool_call_id(&self, _span: &Span, _call_id: &str) {}
 }
 
 /// The live trace or span an [`ExportItem`] was built from.
@@ -337,8 +348,19 @@ impl BackendSpanExporter {
         from_env
     }
 
+    /// Whether the exporter sends to the hosted ingest endpoint. Compared by URL parts, so a
+    /// trailing slash, a trailing dot on the host or an explicit default port still count.
     fn is_openai_endpoint(&self) -> bool {
-        self.endpoint.trim_end_matches('/') == OPENAI_TRACING_INGEST_ENDPOINT
+        let (Ok(endpoint), Ok(hosted)) = (
+            reqwest::Url::parse(&self.endpoint),
+            reqwest::Url::parse(OPENAI_TRACING_INGEST_ENDPOINT),
+        ) else {
+            return false;
+        };
+        endpoint.scheme() == hosted.scheme()
+            && endpoint.host_str().map(|h| h.trim_end_matches('.')) == hosted.host_str()
+            && endpoint.port() == hosted.port()
+            && endpoint.path().trim_end_matches('/') == hosted.path()
     }
 
     /// Whether a response with this status and headers may be retried.
@@ -733,6 +755,11 @@ pub fn sanitize_for_openai(mut payload: Value) -> Value {
         return payload;
     };
     let is_generation = span_data.get("type").and_then(Value::as_str) == Some("generation");
+    // Custom processors can use the offered tool schemas; the hosted ingest payload stays as
+    // it was.
+    if is_generation {
+        span_data.remove("tools");
+    }
     for field in ["input", "output"] {
         if let Some(v) = span_data.get(field) {
             let v = if is_generation {
@@ -1080,6 +1107,37 @@ impl TracingProcessor for InMemoryTraceProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosted_export_drops_offered_generation_tools() {
+        let tools = json!([{"type": "function", "function": {"name": "lookup"}}]);
+        let payload = json!({"span_data": {"type": "generation", "tools": tools}});
+        assert!(
+            sanitize_for_openai(payload)
+                .pointer("/span_data/tools")
+                .is_none()
+        );
+        // Other span types are not generations, so a `tools` key there is the caller's data.
+        let custom = json!({"span_data": {"type": "custom", "data": {"tools": tools}}});
+        assert_eq!(sanitize_for_openai(custom.clone()), custom);
+    }
+
+    #[test]
+    fn hosted_endpoint_is_recognised_by_url_parts() {
+        let hosted = |endpoint: &str| {
+            BackendSpanExporter::new()
+                .with_endpoint(endpoint)
+                .is_openai_endpoint()
+        };
+        assert!(hosted("https://api.openai.com/v1/traces/ingest"));
+        assert!(hosted("https://api.openai.com/v1/traces/ingest/"));
+        assert!(hosted("https://api.openai.com.:443/v1/traces/ingest"));
+        assert!(hosted("https://API.OPENAI.COM/v1/traces/ingest"));
+        assert!(!hosted("http://api.openai.com/v1/traces/ingest"));
+        assert!(!hosted("https://api.openai.com:8443/v1/traces/ingest"));
+        assert!(!hosted("https://api.openai.com/v1/traces"));
+        assert!(!hosted("https://proxy.example/v1/traces/ingest"));
+    }
 
     #[test]
     fn sanitizes_usage_and_truncates() {

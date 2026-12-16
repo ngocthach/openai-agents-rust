@@ -89,3 +89,87 @@ async fn a_restore_onto_tied_duplicate_owners_asks_again() {
         }
     }
 }
+
+/// `test_sticky_function_approval_preserves_another_calls_rejection`: approving one call for
+/// good keeps the explicit rejection of a sibling call (and its message).
+#[tokio::test]
+async fn a_sticky_approval_keeps_another_calls_rejection() {
+    use openai_agents_sdk::items::{RunItem, RunItemKind};
+    use openai_agents_sdk::{RunConfig, RunOptions};
+
+    for streamed in [false, true] {
+        let executed: Log = Arc::default();
+        let record = {
+            let executed = executed.clone();
+            FunctionTool::<()>::new("record", "", move |_ctx, args: serde_json::Value| {
+                let executed = executed.clone();
+                async move {
+                    let value = args["value"].as_str().unwrap_or_default().to_string();
+                    executed.lock().unwrap().push(value.clone());
+                    Ok(value)
+                }
+            })
+            .with_needs_approval(true)
+        };
+        let model = Arc::new(FakeModel::new());
+        model.add_turns(vec![
+            vec![
+                function_call_with_id("record", r#"{"value": "a"}"#, "a"),
+                function_call_with_id("record", r#"{"value": "b"}"#, "b"),
+            ],
+            vec![function_call_with_id("record", r#"{"value": "c"}"#, "c")],
+            vec![assistant_message("done")],
+        ]);
+        let agent = Arc::new(
+            Agent::<()>::new("agent")
+                .with_tool(record)
+                .with_model_instance(model),
+        );
+        let options = || {
+            RunOptions::new(()).run_config(RunConfig {
+                tracing_disabled: true,
+                ..Default::default()
+            })
+        };
+        let paused = Runner::run_with_options(&agent, "start", options())
+            .await
+            .unwrap();
+        let [a, b] = <[_; 2]>::try_from(paused.interruptions.clone()).expect("two approvals");
+        let mut state = paused.to_state();
+        state.reject(&a, false, Some("Skip a".to_string()));
+        state.reject(&b, false, Some("Skip b".to_string()));
+        state.approve(&b, true);
+        let state = RunState::from_json_str(&state.to_json_string().unwrap()).unwrap();
+
+        let (final_output, items) = if streamed {
+            let mut result = Runner::run_streamed_with_options(&agent, state, options());
+            {
+                use futures::StreamExt;
+                let mut events = std::pin::pin!(result.stream_events());
+                while let Some(event) = events.next().await {
+                    event.unwrap();
+                }
+            }
+            let run = result.result().expect("finished");
+            (run.final_output_text(), run.new_items.clone())
+        } else {
+            let run = Runner::run_with_options(&agent, state, options())
+                .await
+                .unwrap();
+            (run.final_output_text(), run.new_items.clone())
+        };
+
+        assert_eq!(*executed.lock().unwrap(), ["b", "c"], "streamed={streamed}");
+        assert_eq!(final_output.as_deref(), Some("done"), "streamed={streamed}");
+        let outputs: Vec<String> = items
+            .iter()
+            .filter_map(|item: &RunItem| match &item.kind {
+                RunItemKind::ToolCallOutput { raw_item, .. } => {
+                    raw_item["output"].as_str().map(str::to_string)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outputs, ["Skip a", "b", "c"], "streamed={streamed}");
+    }
+}

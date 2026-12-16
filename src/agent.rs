@@ -172,6 +172,10 @@ pub struct MCPConfig<C> {
     /// [`crate::tool::default_tool_error_function`]; set it to `None` to re-raise instead.
     /// Mirrors `MCPConfig.failure_error_function`.
     pub failure_error_function: Option<crate::tool::ToolErrorFn<C>>,
+    /// The agent's own approval policy for its local MCP tools, combined with each server's
+    /// `require_approval`. Mirrors `MCPConfig.tool_needs_approval`.
+    #[cfg(feature = "mcp")]
+    pub tool_needs_approval: crate::mcp::MCPToolApprovalPolicy<C>,
 }
 
 impl<C> Clone for MCPConfig<C> {
@@ -180,14 +184,16 @@ impl<C> Clone for MCPConfig<C> {
             convert_schemas_to_strict: self.convert_schemas_to_strict,
             include_server_in_tool_names: self.include_server_in_tool_names,
             failure_error_function: self.failure_error_function.clone(),
+            #[cfg(feature = "mcp")]
+            tool_needs_approval: self.tool_needs_approval.clone(),
         }
     }
 }
 
 impl<C> fmt::Debug for MCPConfig<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MCPConfig")
-            .field("convert_schemas_to_strict", &self.convert_schemas_to_strict)
+        let mut f = f.debug_struct("MCPConfig");
+        f.field("convert_schemas_to_strict", &self.convert_schemas_to_strict)
             .field(
                 "include_server_in_tool_names",
                 &self.include_server_in_tool_names,
@@ -195,8 +201,10 @@ impl<C> fmt::Debug for MCPConfig<C> {
             .field(
                 "failure_error_function",
                 &self.failure_error_function.is_some(),
-            )
-            .finish()
+            );
+        #[cfg(feature = "mcp")]
+        f.field("tool_needs_approval", &self.tool_needs_approval);
+        f.finish()
     }
 }
 
@@ -206,6 +214,8 @@ impl<C: Send + Sync + 'static> Default for MCPConfig<C> {
             convert_schemas_to_strict: false,
             include_server_in_tool_names: false,
             failure_error_function: Some(crate::tool::shared_default_tool_error_function::<C>()),
+            #[cfg(feature = "mcp")]
+            tool_needs_approval: crate::mcp::MCPToolApprovalPolicy::Never,
         }
     }
 }
@@ -220,6 +230,17 @@ impl<C: Send + Sync + 'static> MCPConfig<C> {
     /// Prefix local MCP tool names with their server name.
     pub fn with_include_server_in_tool_names(mut self, include: bool) -> Self {
         self.include_server_in_tool_names = include;
+        self
+    }
+
+    /// Set the agent's own approval policy for its local MCP tools; `true`/`false` convert to
+    /// [`crate::mcp::MCPToolApprovalPolicy::Always`]/[`Never`](crate::mcp::MCPToolApprovalPolicy::Never).
+    #[cfg(feature = "mcp")]
+    pub fn with_tool_needs_approval(
+        mut self,
+        policy: impl Into<crate::mcp::MCPToolApprovalPolicy<C>>,
+    ) -> Self {
+        self.tool_needs_approval = policy.into();
         self
     }
 
@@ -275,6 +296,10 @@ pub struct Agent<C> {
     /// agent nor the run selects a model and the provider's model reports no defaults.
     /// Mirrors the settings `Agent.__post_init__` stores for an omitted `model_settings`.
     pub(crate) implicit_model_settings: ModelSettings,
+    /// Set when `model_settings` were made explicit by [`Agent::model_settings_mut`]: they
+    /// started from `implicit_model_settings`, so a `reasoning` / `verbosity` still equal to
+    /// that default counts as filled in by the SDK, not chosen by the caller.
+    pub(crate) model_settings_from_defaults: bool,
     /// Tools.
     pub tools: Vec<Tool<C>>,
     /// MCP servers providing tools.
@@ -338,6 +363,7 @@ impl<C> Agent<C> {
             model_settings: self.model_settings.clone(),
             model_settings_explicit: self.model_settings_explicit,
             implicit_model_settings: self.implicit_model_settings.clone(),
+            model_settings_from_defaults: self.model_settings_from_defaults,
             tools: self.tools.clone(),
             #[cfg(feature = "mcp")]
             mcp_servers: self.mcp_servers.clone(),
@@ -397,6 +423,7 @@ impl<C: Send + Sync + 'static> Agent<C> {
             implicit_model_settings: crate::models::default_models::get_default_model_settings(
                 None,
             ),
+            model_settings_from_defaults: false,
             tools: Vec::new(),
             #[cfg(feature = "mcp")]
             mcp_servers: Vec::new(),
@@ -454,19 +481,38 @@ impl<C: Send + Sync + 'static> Agent<C> {
     /// Set the model by name or instance.
     pub fn with_model(mut self, model: impl Into<AgentModel>) -> Self {
         self.model = Some(model.into());
+        self.refresh_implicit_model_settings();
         self
     }
 
     /// Set a model instance.
     pub fn with_model_instance(mut self, model: Arc<dyn Model>) -> Self {
         self.model = Some(AgentModel::Instance(model));
+        self.refresh_implicit_model_settings();
         self
+    }
+
+    /// While the caller has not set model settings, the SDK defaults follow the agent's model:
+    /// a name's own defaults, none for a model instance. Port of
+    /// `_initial_model_settings_for_model`.
+    fn refresh_implicit_model_settings(&mut self) {
+        if self.model_settings_explicit {
+            return;
+        }
+        self.implicit_model_settings = match &self.model {
+            Some(AgentModel::Name(name)) => {
+                crate::models::default_models::get_default_model_settings(Some(name))
+            }
+            Some(AgentModel::Instance(_)) => ModelSettings::default(),
+            None => crate::models::default_models::get_default_model_settings(None),
+        };
     }
 
     /// Set model settings (explicit settings override model defaults).
     pub fn with_model_settings(mut self, settings: ModelSettings) -> Self {
         self.model_settings = settings;
         self.model_settings_explicit = true;
+        self.model_settings_from_defaults = false;
         self
     }
 
@@ -489,6 +535,7 @@ impl<C: Send + Sync + 'static> Agent<C> {
                 .implicit_model_settings
                 .resolve(Some(&self.model_settings));
             self.model_settings_explicit = true;
+            self.model_settings_from_defaults = true;
         }
         &mut self.model_settings
     }
@@ -723,10 +770,20 @@ impl<C: Send + Sync + 'static> Agent<C> {
         .await?;
         for (t, on) in self.tools.iter().zip(enabled) {
             match t {
-                Tool::Function(_) => {
-                    if on {
-                        out.push(t.clone());
+                Tool::Function(_f) => {
+                    if !on {
+                        continue;
                     }
+                    // An MCP tool converted elsewhere still answers to this agent's policy.
+                    #[cfg(feature = "mcp")]
+                    if let Some(bound) = crate::mcp::util::bind_agent_approval_policy(
+                        _f,
+                        &self.mcp_config.tool_needs_approval,
+                    )? {
+                        out.push(Tool::Function(Arc::new(bound)));
+                        continue;
+                    }
+                    out.push(t.clone());
                 }
                 Tool::Shell(shell) => {
                     shell.validate()?;
@@ -894,7 +951,11 @@ const STRUCTURED_INPUT_PREAMBLE: &str = "You are being called as a tool. The fol
 
 /// The default message built from structured agent-tool input.
 pub fn default_tool_input_builder(options: &StructuredToolInput<'_>) -> String {
-    let pretty = |v: &Value| serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string());
+    let pretty = |v: &Value| {
+        crate::util::escape_invisible_json(
+            serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string()),
+        )
+    };
     let mut sections = vec![
         STRUCTURED_INPUT_PREAMBLE.to_string(),
         "## Structured Input Data:".to_string(),
@@ -1005,7 +1066,7 @@ fn describe_schema_field(field: &Value) -> Option<(String, Option<&str>)> {
                     let mut preview = values
                         .iter()
                         .take(5)
-                        .map(Value::to_string)
+                        .map(|value| crate::util::escape_invisible_json(value.to_string()))
                         .collect::<Vec<_>>()
                         .join(" | ");
                     if values.len() > 5 {
@@ -1015,7 +1076,13 @@ fn describe_schema_field(field: &Value) -> Option<(String, Option<&str>)> {
                 };
                 Some((label, description))
             }
-            (_, Some(value)) => Some((format!("literal({value})"), description)),
+            (_, Some(value)) => Some((
+                format!(
+                    "literal({})",
+                    crate::util::escape_invisible_json(value.to_string())
+                ),
+                description,
+            )),
             _ => None,
         },
     }
@@ -1338,6 +1405,10 @@ impl<C: Send + Sync + 'static> Agent<C> {
         let needs_approval = options.needs_approval.clone();
         let is_enabled = options.is_enabled.clone();
         let failure_error_function = options.failure_error_function.clone();
+        let handoff_guardrails = options
+            .run_config
+            .as_ref()
+            .map(|config| config.run_handoff_input_guardrails);
         let opts = Arc::new(options);
         let runner = runner;
         let schema_for_builder = schema.clone();
@@ -1413,7 +1484,22 @@ impl<C: Send + Sync + 'static> Agent<C> {
                     run_opts.session = opts.session.clone();
                     let input: RunInput = match parent.take_nested_state(&tool_ctx.tool_call_id) {
                         Some(state) => {
-                            let nested = RunState::from_json(state.clone())?;
+                            let mut nested = RunState::from_json(state.clone())?;
+                            // The nested checkpoint also carries the caller's decisions, whose
+                            // owners belong to the caller's graph: only this graph's owners are
+                            // checked against it when the nested run resumes.
+                            let graph =
+                                crate::run_internal::agent_identity::reachable_agent_names(&agent);
+                            nested.restored_function_approval_keys.retain(|key| {
+                                key.split_once('\u{1}').is_none_or(|(owner, _)| {
+                                    owner.is_empty()
+                                        || graph.iter().any(|name| name == owner)
+                                        || crate::run_internal::agent_identity::resolve_identity(
+                                            &agent, owner,
+                                        )
+                                        .is_some()
+                                })
+                            });
                             // Keep the nested run's progress reachable from the caller's
                             // checkpoints while it resumes: a cancelled resume then keeps the
                             // tool outputs the nested run already committed.
@@ -1447,6 +1533,8 @@ impl<C: Send + Sync + 'static> Agent<C> {
                     };
                     let result = match run.await {
                         Ok(result) => result,
+                        // Only the application can correct a nested resume's configuration.
+                        Err(e) if e.is_handoff_guardrail_config() => return Err(e),
                         Err(e) => match &opts.failure_error_function {
                             // Report the failure to the calling model instead of failing the
                             // outer run. Port of `as_tool(failure_error_function=...)`.
@@ -1478,6 +1566,7 @@ impl<C: Send + Sync + 'static> Agent<C> {
         tool.needs_approval = needs_approval;
         tool.is_enabled = is_enabled;
         tool.is_agent_tool = true;
+        tool.agent_tool_handoff_guardrails = handoff_guardrails;
         // `as_tool` resolves its failure policy itself (Python passes it, or the default,
         // explicitly), so the run's `tool_error_formatter` does not rewrite agent tool
         // failures, and a custom policy also covers the output extractor.
@@ -1490,6 +1579,9 @@ impl<C: Send + Sync + 'static> Agent<C> {
             self.name.clone(),
             tool.name.clone(),
         ));
+        tool.agent_tool_graph = Arc::new(
+            crate::run_internal::agent_identity::reachable_agent_names(self),
+        );
         Ok(tool)
     }
 }

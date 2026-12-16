@@ -802,7 +802,7 @@ async fn compaction_wrapping_encrypted_storage_summarizes_plaintext_and_stores_c
 
     let requests = captured.lock().unwrap().clone();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].body["model"], json!("gpt-4.1"));
+    assert_eq!(requests[0].body["model"], json!("gpt-6-luna"));
     assert_eq!(
         requests[0].body["input"],
         json!([{"role": "user", "content": "private history"}])
@@ -928,4 +928,103 @@ async fn pop_works_through_a_compaction_wrapper_underneath() {
     assert_eq!(session.get_items(None).await.unwrap(), items);
     assert_eq!(session.pop_item().await.unwrap(), Some(items[1].clone()));
     assert_eq!(session.get_items(None).await.unwrap(), items[..1].to_vec());
+}
+
+/// Rewrite the newest stored envelope with a byte order mark before its token, leaving the
+/// signed contents unchanged.
+async fn prefix_latest_token(store: &Arc<SqliteSession>) {
+    let mut envelope = store.pop_item().await.unwrap().unwrap().as_value().clone();
+    let payload = envelope["payload"].as_str().unwrap();
+    envelope["payload"] = json!(format!("\u{feff}{payload}"));
+    store
+        .add_items(vec![InputItem::from_value(envelope)])
+        .await
+        .unwrap();
+}
+
+/// `test_encrypted_session_preserves_authenticatable_non_ascii_token`: Python's Fernet drops
+/// bytes outside the base64 alphabet, so a token behind a byte order mark still authenticates
+/// with its key. It reads and pops normally; another key's pop leaves every row in place.
+#[tokio::test]
+async fn a_token_behind_a_byte_order_mark_still_authenticates() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = backend(&dir, "prefixed");
+    let correct = encrypted(&store, "correct", 600);
+    let wrong = encrypted(&store, "wrong", 600);
+    let (first, second) = (user("first"), assistant("second"));
+    correct
+        .add_items(vec![first.clone(), second.clone()])
+        .await
+        .unwrap();
+    prefix_latest_token(&store).await;
+    let observer = rusqlite::Connection::open(dir.path().join("history.db")).unwrap();
+    let rows = |c: &rusqlite::Connection| -> Vec<(i64, String)> {
+        let mut stmt = c
+            .prepare("SELECT id, message_data FROM agent_messages ORDER BY id")
+            .unwrap();
+        let mapped = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .unwrap();
+        mapped.map(|row| row.unwrap()).collect()
+    };
+    let original = rows(&observer);
+
+    assert_eq!(
+        correct.get_items(None).await.unwrap(),
+        vec![first.clone(), second.clone()]
+    );
+    assert_eq!(
+        correct.get_items(Some(1)).await.unwrap(),
+        vec![second.clone()]
+    );
+    assert!(wrong.get_items(None).await.unwrap().is_empty());
+    assert!(wrong.pop_item().await.is_err());
+    assert_eq!(rows(&observer), original);
+    assert_eq!(correct.pop_item().await.unwrap(), Some(second));
+    assert_eq!(correct.get_items(None).await.unwrap(), vec![first]);
+    assert_eq!(rows(&observer), original[..1].to_vec());
+}
+
+/// `test_encrypted_compaction_retains_expired_non_ascii_prefix`: expiry pruning reads tokens as
+/// ASCII text, as Python's does, so an expired token behind a byte order mark is retained rather
+/// than pruned, and a session with a longer TTL still reads it.
+#[tokio::test]
+async fn compaction_retains_an_expired_token_behind_a_byte_order_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = backend(&dir, "prefixed");
+    let compacted = json!({"type": "compaction", "id": "cmp-1", "encrypted_content": "summary"});
+    let (base, _captured) = mock_openai(vec![json!({
+        "id": "cmp_1",
+        "output": [compacted],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    })])
+    .await;
+    let encrypted_store: Arc<dyn Session> = Arc::new(encrypted(&store, KEY, TTL));
+    let session: Arc<dyn Session> = Arc::new(
+        compaction_over(encrypted_store, base, CompactionMode::Input)
+            .with_should_trigger_compaction(|_| true),
+    );
+    let old = user("earlier history");
+    session.add_items(vec![old.clone()]).await.unwrap();
+    prefix_latest_token(&store).await;
+    let prefix = store.get_items(None).await.unwrap();
+    tokio::time::sleep(PAST_TTL).await;
+
+    let model = Arc::new(FakeModel::new());
+    model.add_turn(vec![assistant_message("answer")]);
+    run_with(&agent_with(&model), "next", session.clone(), None, false)
+        .await
+        .unwrap();
+
+    let stored = store.get_items(None).await.unwrap();
+    assert_eq!(stored[..stored.len() - 1], prefix[..]);
+    assert_eq!(
+        session.get_items(None).await.unwrap(),
+        vec![InputItem::from_value(compacted.clone())]
+    );
+    let recovery = encrypted(&store, KEY, 600);
+    assert_eq!(
+        recovery.get_items(None).await.unwrap(),
+        vec![old, InputItem::from_value(compacted)]
+    );
 }

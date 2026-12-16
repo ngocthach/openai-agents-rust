@@ -75,16 +75,17 @@ impl CodexOptions {
     /// Resolve the API key the way `codex_tool` does: the explicit key, then `CODEX_API_KEY` and
     /// `OPENAI_API_KEY` from the env override, then from the process environment, then the
     /// default OpenAI key configured on the SDK.
+    ///
+    /// An explicit env override, even an empty one, is the whole environment the tool gets: the
+    /// host's variables and the SDK's default key are never consulted for it.
     pub(crate) fn resolve_api_key(&self) -> Option<String> {
         if let Some(key) = self.api_key.as_ref().filter(|k| !k.is_empty()) {
             return Some(key.clone());
         }
         if let Some(env) = &self.env {
-            for key in ["CODEX_API_KEY", "OPENAI_API_KEY"] {
-                if let Some(value) = env.get(key).filter(|v| !v.is_empty()) {
-                    return Some(value.clone());
-                }
-            }
+            return ["CODEX_API_KEY", "OPENAI_API_KEY"]
+                .into_iter()
+                .find_map(|key| env.get(key).filter(|v| !v.is_empty()).cloned());
         }
         for key in ["CODEX_API_KEY", "OPENAI_API_KEY"] {
             if let Ok(value) = std::env::var(key)

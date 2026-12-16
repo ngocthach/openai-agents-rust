@@ -10,6 +10,9 @@
 
 #![allow(clippy::field_reassign_with_default)]
 
+mod legacy_approval_snapshot;
+use legacy_approval_snapshot::encode_legacy_approval_defaults;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -222,6 +225,7 @@ async fn schema_1_14_sticky_approval_binds_pending_hosted_mcp_invocation() {
     let item = state.get_interruptions()[0].clone();
     state.approve(&item, true);
     let mut wire = state.to_json().unwrap();
+    encode_legacy_approval_defaults(&mut wire);
     wire["$schemaVersion"] = json!("1.14");
     wire["context"]
         .as_object_mut()

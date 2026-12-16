@@ -24,43 +24,103 @@ pub const DEFAULT_MIN_SENTENCE_LENGTH: usize = 20;
 /// ```
 pub fn get_sentence_based_splitter(min_sentence_length: usize) -> TextSplitter {
     Arc::new(move |text_buffer: &str| {
-        let trimmed = text_buffer.trim();
-        let sentences = split_after_sentence_end(trimmed);
-        let (last, head) = sentences.split_last().expect("at least one sentence");
-        let combined = head.join(" ");
+        let text = text_buffer.trim();
+        let mut combined = String::new();
+        let mut start = 0;
+        for boundary in sentence_boundaries(text) {
+            // Wait for the next sentence: a closing mark may arrive in the next delta.
+            if boundary.end == text.len() {
+                break;
+            }
+            combined.push_str(&text[start..boundary.ending_end]);
+            if boundary.end > boundary.ending_end {
+                combined.push(' ');
+            }
+            start = boundary.end;
+        }
+        let combined = combined.trim_end();
         if combined.chars().count() >= min_sentence_length {
+            // Keep the whitespace separating the held text from the next streamed delta.
             let trailing = &text_buffer[text_buffer.trim_end().len()..];
-            return (combined, format!("{last}{trailing}"));
+            return (
+                combined.to_string(),
+                format!("{}{trailing}", &text[start..]),
+            );
         }
         (String::new(), text_buffer.to_string())
     })
 }
 
-/// Split on whitespace runs that follow a sentence-final `.`, `!` or `?`.
+/// Where one sentence ends: its final mark (and closing quotes) end at `ending_end`, and the
+/// whitespace after it at `end`.
+struct SentenceBoundary {
+    ending_end: usize,
+    end: usize,
+}
+
+/// The sentence boundaries of `text`, left to right.
 ///
-/// Port of Python's `re.split(r"(?<=[.!?])\s+", text)`; always returns at least one element.
-fn split_after_sentence_end(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
+/// An ASCII `.`, `!` or `?`, with one optional closing quote, ends a sentence only when
+/// whitespace follows, so `3.5` and `p.m.x` do not split. A full-width `。`, `！` or `？`, with
+/// any closing marks after it, ends one on its own: Chinese and Japanese put no space between
+/// sentences. Port of Python's `_SENTENCE_BOUNDARY` pattern.
+fn sentence_boundaries(text: &str) -> Vec<SentenceBoundary> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let mut start = 0;
+    let offset = |i: usize| chars.get(i).map_or(text.len(), |(index, _)| *index);
+    let is_space = |i: usize| chars.get(i).is_some_and(|(_, c)| c.is_whitespace());
+    let mut boundaries = Vec::new();
     let mut i = 0;
-    let mut previous: Option<char> = None;
     while i < chars.len() {
-        let (index, c) = chars[i];
-        if c.is_whitespace() && matches!(previous, Some('.' | '!' | '?')) {
-            out.push(&text[start..index]);
-            while i < chars.len() && chars[i].1.is_whitespace() {
-                i += 1;
+        let ending = match chars[i].1 {
+            '.' | '!' | '?' => {
+                let quoted = chars
+                    .get(i + 1)
+                    .is_some_and(|(_, c)| matches!(c, '"' | '\'' | '\u{201d}' | '\u{2019}'));
+                if quoted && is_space(i + 2) {
+                    Some(i + 2)
+                } else if is_space(i + 1) {
+                    Some(i + 1)
+                } else {
+                    None
+                }
             }
-            start = chars.get(i).map_or(text.len(), |(index, _)| *index);
-            previous = None;
+            '\u{3002}' | '\u{ff01}' | '\u{ff1f}' => {
+                let mut j = i + 1;
+                while chars.get(j).is_some_and(|(_, c)| {
+                    matches!(
+                        c,
+                        '\u{3002}'
+                            | '\u{ff01}'
+                            | '\u{ff1f}'
+                            | '\u{300d}'
+                            | '\u{300f}'
+                            | '\u{201d}'
+                            | '\u{2019}'
+                            | '"'
+                            | '\''
+                    )
+                }) {
+                    j += 1;
+                }
+                Some(j)
+            }
+            _ => None,
+        };
+        let Some(ending) = ending else {
+            i += 1;
             continue;
+        };
+        let mut end = ending;
+        while is_space(end) {
+            end += 1;
         }
-        previous = Some(c);
-        i += 1;
+        boundaries.push(SentenceBoundary {
+            ending_end: offset(ending),
+            end: offset(end),
+        });
+        i = end;
     }
-    out.push(&text[start..]);
-    out
+    boundaries
 }
 
 #[cfg(test)]
@@ -69,11 +129,16 @@ mod tests {
 
     /// Feed text through the splitter the way `StreamedAudioResult::add_text` does.
     fn stream(text: &str, chunk_size: usize) -> Vec<String> {
-        let split = get_sentence_based_splitter(DEFAULT_MIN_SENTENCE_LENGTH);
+        stream_with(text, chunk_size, DEFAULT_MIN_SENTENCE_LENGTH)
+    }
+
+    fn stream_with(text: &str, chunk_size: usize, min_sentence_length: usize) -> Vec<String> {
+        let split = get_sentence_based_splitter(min_sentence_length);
         let mut buffer = String::new();
         let mut spoken = Vec::new();
-        for chunk in text.as_bytes().chunks(chunk_size) {
-            buffer.push_str(std::str::from_utf8(chunk).expect("ascii test input"));
+        let chars: Vec<char> = text.chars().collect();
+        for chunk in chars.chunks(chunk_size) {
+            buffer.extend(chunk);
             let (chunk, rest) = split(&buffer);
             buffer = rest;
             if !chunk.is_empty() {
@@ -132,6 +197,87 @@ mod tests {
                 "This sentence is long enough to flush.".to_string(),
                 "He".to_string()
             )
+        );
+    }
+
+    fn pair(spoken: &str, held: &str) -> (String, String) {
+        (spoken.to_string(), held.to_string())
+    }
+
+    /// Full-width sentence marks have no space after them, so they split on their own; without
+    /// that a Chinese or Japanese reply was only spoken once all of it had streamed in.
+    #[test]
+    fn cjk_text_is_spoken_sentence_by_sentence() {
+        let texts = [
+            "好的，这是计划。首先我们收拾行李，然后开车去机场。最后我们登机休息！你觉得怎么样？",
+            "はい、これが計画です。まず荷物をまとめて、次に車で空港へ行きます。最後に飛行機に乗ります。",
+        ];
+        for text in texts {
+            for chunk_size in [1, 3, 7] {
+                let spoken = stream_with(text, chunk_size, 10);
+                assert!(spoken.len() > 1, "{text} {chunk_size}: {spoken:?}");
+                assert_eq!(spoken.concat(), text, "{chunk_size}");
+            }
+        }
+    }
+
+    #[test]
+    fn cjk_sentences_stay_unspaced() {
+        let split = get_sentence_based_splitter(5);
+        assert_eq!(
+            split("这是第一句话。这是第二句话。还没"),
+            pair("这是第一句话。这是第二句话。", "还没")
+        );
+    }
+
+    #[test]
+    fn cjk_split_waits_for_text_after_closing_punctuation() {
+        let split = get_sentence_based_splitter(2);
+        let (_, buffer) = split("「好。");
+        assert_eq!(buffer, "「好。");
+        assert_eq!(split(&format!("{buffer}」 ")), pair("", "「好。」 "));
+        assert_eq!(
+            split(&format!("{buffer}」下一句 ")),
+            pair("「好。」", "下一句 ")
+        );
+        assert_eq!(split("真的吗！？下一句"), pair("真的吗！？", "下一句"));
+    }
+
+    #[test]
+    fn only_present_sentence_separators_are_normalized() {
+        let split = get_sentence_based_splitter(5);
+        assert_eq!(
+            split("  Hello.\n\t你好。明天！\u{3000} Next  "),
+            pair("Hello. 你好。明天！", "Next  ")
+        );
+    }
+
+    #[test]
+    fn a_quoted_sentence_is_spoken_before_the_next_one() {
+        for (open, close) in [
+            ('"', '"'),
+            ('\u{201c}', '\u{201d}'),
+            ('\u{2018}', '\u{2019}'),
+            ('\'', '\''),
+        ] {
+            let sentence = format!("She said, {open}This is a complete sentence.{close}");
+            assert_eq!(
+                get_sentence_based_splitter(DEFAULT_MIN_SENTENCE_LENGTH)(&format!(
+                    "{sentence} Next "
+                )),
+                pair(&sentence, "Next "),
+                "{open}{close}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_sentence_boundaries_can_span_streamed_deltas() {
+        let question = "She asked, \u{201c}Is this a complete sentence?\u{201d}";
+        let answer = "He shouted, 'This is a complete sentence!'";
+        assert_eq!(
+            stream(&format!("{question}\t{answer} Next"), 1),
+            [question, answer, "Next"]
         );
     }
 }

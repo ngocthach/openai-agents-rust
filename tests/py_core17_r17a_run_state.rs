@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use openai_agents_sdk::items::{
     FunctionCall, InputItem, OutputItem, RunItem, RunItemKind, ToolApprovalItem,
 };
-use openai_agents_sdk::run_context::{ApprovalRecord, ApprovalsState, RunContext};
+use openai_agents_sdk::run_context::{ApprovalsState, RunContext};
 use openai_agents_sdk::run_state::{CURRENT_SCHEMA_VERSION, RunState};
 use openai_agents_sdk::testing::{ScriptedModel, ScriptedStep, assistant_message};
 use openai_agents_sdk::tool::FunctionTool;
@@ -220,21 +220,16 @@ fn an_item_without_an_identity_never_selects_a_pending_owner() {
     }
 }
 
-/// `test_approval_takes_precedence_over_rejection_when_both_true`: a record that was written
-/// with both a permanent approval and a permanent rejection reads as approved.
+/// `test_approval_takes_precedence_over_rejection_when_both_true`: a record an earlier release
+/// wrote with both a permanent approval and a permanent rejection reads as approved.
 #[test]
 fn approval_takes_precedence_over_rejection_when_both_are_permanent() {
-    let mut records = std::collections::BTreeMap::new();
-    records.insert(
-        format!("{AGENT}\u{1}test_tool"),
-        ApprovalRecord {
-            approved_always: true,
-            rejected_always: true,
-            ..Default::default()
-        },
-    );
+    let records: ApprovalsState = serde_json::from_value(serde_json::json!({
+        format!("{AGENT}\u{1}test_tool"): {"approved_always": true, "rejected_always": true}
+    }))
+    .unwrap();
     let context = RunContext::new(());
-    context.import_approvals(&ApprovalsState(records));
+    context.import_approvals(&records);
     assert_eq!(
         context.is_tool_approved(AGENT, "test_tool", "call_id"),
         Some(true)

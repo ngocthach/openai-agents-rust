@@ -1441,6 +1441,19 @@ impl crate::sandbox::session::SandboxSession for InstrumentedSession {
         .await
     }
 
+    async fn read_for_availability(
+        &self,
+        path: &str,
+        user: Option<&crate::sandbox::types::User>,
+    ) -> SandboxResult<Vec<u8>> {
+        self.record(
+            SandboxOp::Read,
+            vec![("path".to_string(), path.to_string())],
+            self.inner.read_for_availability(path, user),
+        )
+        .await
+    }
+
     async fn write_file_as(
         &self,
         path: &str,
@@ -1623,6 +1636,10 @@ impl crate::sandbox::session::SandboxSession for InstrumentedSession {
         self.inner.ensure_runtime_helper_installed(helper).await
     }
 
+    async fn workspace_fingerprint_helper_command(&self) -> SandboxResult<Vec<String>> {
+        self.inner.workspace_fingerprint_helper_command().await
+    }
+
     async fn extract(
         &self,
         path: &str,
@@ -1782,6 +1799,24 @@ impl crate::sandbox::session::SandboxSession for InstrumentedSession {
             SandboxOp::Write,
             data,
             self.inner.write_new_file(path, contents, user),
+        )
+        .await
+    }
+
+    async fn write_new_private_file(
+        &self,
+        path: &str,
+        contents: &[u8],
+        user: Option<&crate::sandbox::types::User>,
+    ) -> SandboxResult<()> {
+        let mut data = vec![("path".to_string(), path.to_string())];
+        if self.instrumentation.policy().include_write_len {
+            data.push(("bytes".to_string(), contents.len().to_string()));
+        }
+        self.record(
+            SandboxOp::Write,
+            data,
+            self.inner.write_new_private_file(path, contents, user),
         )
         .await
     }

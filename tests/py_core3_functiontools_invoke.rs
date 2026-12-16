@@ -19,7 +19,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-const GENERIC: &str = "An error occurred while running the tool. Please try again.";
+const GENERIC: &str = "An error occurred while running the tool.";
 const SECRET: &str = "SECRET_TOKEN_123";
 
 #[derive(Deserialize, JsonSchema)]

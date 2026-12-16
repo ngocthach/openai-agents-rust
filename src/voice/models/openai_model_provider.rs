@@ -11,7 +11,7 @@ use crate::voice::models::{OpenAISTTModel, OpenAITTSModel};
 pub const DEFAULT_STT_MODEL: &str = "gpt-transcribe";
 
 /// The text-to-speech model used when none is given.
-pub const DEFAULT_TTS_MODEL: &str = "gpt-4o-mini-tts";
+pub const DEFAULT_TTS_MODEL: &str = super::openai_tts::REALTIME_TTS_MODEL;
 
 /// The error Python's constructor raises for an explicit client combined with client options.
 const CONFLICTING_CLIENT_OPTIONS: &str =

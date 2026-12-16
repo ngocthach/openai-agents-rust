@@ -16,7 +16,7 @@ exclude = ["plans/", ".claude/", ".github/"]
 [package.metadata.docs.rs]
 # Every feature except `mongodb`: the `mongodb` 3.9 crate fails to compile on the nightly docs.rs
 # currently uses (a compiler async-drop cycle error), which fails the whole documentation build.
-features = ["macros", "sqlite", "mcp", "websocket", "realtime", "voice", "sandbox", "encrypt", "redis", "sqlx", "provider-auth"]
+features = ["macros", "sqlite", "mcp", "websocket", "realtime", "voice", "sandbox", "encrypt", "redis", "sqlx", "provider-auth", "a2a"]
 
 [workspace]
 members = ["macros"]
@@ -29,10 +29,10 @@ mcp = ["dep:rmcp", "dep:sha1"]
 websocket = ["dep:tokio-tungstenite"]
 realtime = ["dep:tokio-tungstenite", "dep:base64"]
 voice = ["dep:base64", "dep:tokio-tungstenite"]
-sandbox = ["dep:base64", "dep:portable-pty", "dep:tokio-tungstenite", "dep:tar", "dep:flate2", "dep:zip", "dep:rustix"]
+sandbox = ["dep:base64", "dep:portable-pty", "dep:tokio-tungstenite", "dep:tar", "dep:flate2", "dep:zip", "dep:rustix", "rustix/process"]
 # Opt-in host-side removal for private, rootful Linux Docker containers. Never enabled by default.
 # The `docker-removal-worker` binary and `DockerRemovalService` need the caller to supply root.
-docker-removal = ["sandbox", "rustix/process", "rustix/thread"]
+docker-removal = ["sandbox", "rustix/process", "rustix/thread", "rustix/time"]
 encrypt = ["dep:hkdf", "dep:base64", "dep:aes", "dep:cbc", "dep:hmac"]
 redis = ["dep:redis"]
 mongodb = ["dep:mongodb"]
@@ -41,6 +41,8 @@ sqlx = ["dep:sqlx"]
 # `extensions::models` (AWS SigV4 for Bedrock/SageMaker, Google OAuth for Vertex AI,
 # IBM IAM for watsonx.ai).
 provider-auth = ["dep:hmac", "dep:base64", "dep:aws-lc-rs"]
+# Typed client of an approved A2A 1.0 JSON-RPC peer (`extensions::a2a`).
+a2a = []
 
 [dependencies]
 openai-agents-sdk-macros = { version = "0.24.4", path = "macros", optional = true }

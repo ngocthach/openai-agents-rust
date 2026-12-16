@@ -345,13 +345,24 @@ fn run_streamed_default<C: Send + Sync + 'static>(
         control: control.clone(),
     };
     let scope = ScopeSnapshot::capture();
+    // A streamed agent-tool run keeps measuring its spans apart from its parallel siblings.
+    let usage_scopes = crate::usage::span_usage_scopes();
+    // An agent-tool run started from a run still deciding its input keeps waiting for it.
+    let caller_verdict = crate::run_internal::caller_input_verdict::caller_verdict();
     let start_agent = agent.clone();
     let max_turns = options.max_turns;
     let finished_control = control.clone();
     let handle = tokio::spawn(async move {
         let result = scope
-            .enter(Box::pin(run_loop(agent, input, options, Some(sink))))
+            .enter(crate::usage::with_span_usage_scopes(
+                usage_scopes,
+                crate::run_internal::caller_input_verdict::with_caller_verdict(
+                    caller_verdict,
+                    Box::pin(run_loop(agent, input, options, Some(sink))),
+                ),
+            ))
             .await;
+        finished_control.settle_failure(result.as_ref().err());
         finished_control.mark_finished();
         let _ = tx.send(StreamMsg::Done(Box::new(result)));
     });

@@ -1,5 +1,186 @@
 # Changelog
 
+## Unreleased (sync with Python openai-agents 0.27.0 and main at `3a97a1294`)
+
+Ports the 187 upstream commits from 0.24.0 (`cd26bbbc5`) to `3a97a1294` that touch the SDK; each
+is listed with its Rust counterpart (105 ported, 32 already present, 3 superseded) or why it
+does not apply (47), with one dependency bump that changed output, in
+`plans/261216-0743-sync-python-upstream-0-27/plan.md`. Highlights: per-agent approval policies for
+local MCP tools bound to the listed tool definition (RunState schema 1.27), expired Streamable
+HTTP MCP session renewal, an optional typed A2A 1.0 client (feature `a2a`), handoff input
+guardrails, persistent approval defaults (schema 1.26), GPT-5-or-newer model defaults and a
+realtime model as the voice pipeline's default text-to-speech model.
+
+Public API:
+- `SpanData::Generation.tools`: new field.
+- `AgentsError::ModelBehaviorError.terminal_usage`: new field (`terminal_usage()` accessor).
+- `ApplyPatchOperation.call_id`: new field.
+- `Model::request_settings` and `RequestSettingsContext`: new trait method (defaulted) and type.
+- `CodexToolOptions.image_attachments`: new field; `with_image_attachments`.
+- RunState schema `1.26`/`1.27` (reads 1.0-1.22 and 1.25-1.27; 1.23/1.24 belong to Python's 1.0
+  preview line and are refused). Snapshots are written as 1.26, or as 1.27 (with
+  `mcp_approval_agents` and four-element `mcp_tool_bindings`) when an agent of the run uses a local
+  MCP approval policy: upgrade every process that reads checkpoints before any that writes them.
+  A snapshot (or nested run) carrying the handoff-guardrail marker needs 1.25+, one carrying an
+  approval default needs 1.26+.
+- `ApprovalRecord`: `approved_always` / `rejected_always` are replaced by
+  `default_decision: Option<bool>`; a persistent decision now also records its own call id.
+  The derived serde form still reads the old flags.
+- `RunConfig::run_handoff_input_guardrails` (with `with_run_handoff_input_guardrails`) and
+  `RunState::requires_handoff_input_guardrails`: new fields (a struct literal without
+  `..Default::default()` no longer compiles).
+- `SandboxSession::write_new_private_file` and `SandboxSession::workspace_fingerprint_helper_command`:
+  new defaulted trait methods. A session wrapper that forwards to an inner session must forward
+  these too (the private-file default refuses).
+- `sandbox::sandboxes::docker::assert_container_unprivileged`: new.
+- `ChatStreamOptions.recognize_extended_content_filter`: new field (a struct literal without
+  `..Default::default()` no longer compiles); `OpenAIChatCompletionsModel::with_recognize_extended_content_filter`.
+- `TraceProvider::get_processors` / `remove_processor`: new defaulted trait methods (the default
+  refuses); `get_trace_processors()` / `remove_trace_processor()`.
+- `RunResultStreaming::failure_stage()` and `StreamFailureStage`: new.
+- `RunState::get_blocked_tool_approval_call_id`: new.
+- `archive::prepare_tar_bytes_for_hydration`: new.
+- `VoicePipeline::with_max_concurrent_tts_calls` / `with_max_buffered_audio_bytes`: new.
+- `voice::models::REALTIME_TTS_MODEL`: new; `DEFAULT_TTS_MODEL` is now that model.
+- `MCPServerStreamableHttpParams.renew_expired_session`: new field (a struct literal without
+  `..Default::default()` no longer compiles).
+- `extensions::a2a` (feature `a2a`): `A2AClient`, `A2AClientOptions`, `A2AError`, the A2A 1.0
+  card, message and task types.
+- `MCPConfig.tool_needs_approval` (`mcp` feature), `MCPConfig::with_tool_needs_approval`,
+  `mcp::MCPToolApprovalPolicy` / `MCPToolApprovalFn`: an agent's own approval policy for its local
+  MCP tools. `RunState.mcp_approval_agents`, `RunState.mcp_live_grants` (never serialized),
+  `ProcessedResponseSnapshot.mcp_approval_digests`, `run_state::MCP_APPROVAL_SCHEMA_VERSION`: new
+  fields/const (struct literals need `..Default::default()`). The unsupported-schema error now ends
+  "The latest supported version is 1.27." as Python's does.
+
+Behaviour:
+- Response and generation span usage, streamed Chat Completions response usage, saved run usage and the SQLite
+  session's stored turn usage carry `cache_write_tokens_details: null` in the input token details, as the Python
+  SDK does with `openai` 3.48. Streamed Anthropic and other adapter responses no longer drop the
+  cache-write token count from their usage.
+- Chat Completions on the OpenAI API sends `max_completion_tokens` instead of `max_tokens`
+  (unless `extra_body` or a raw token/prediction arg is set).
+- GPT-5-or-newer names (`gpt-6-*` included) get low verbosity by default; `gpt-6-astra` low effort.
+- An agent's SDK default settings follow `with_model` / `with_model_instance` (they were always the
+  default model's, so `model_settings_mut` on a `gpt-4.1` agent copied GPT-5 defaults).
+- Responses compaction defaults to `gpt-6-luna` (was `gpt-4.1`).
+- Codex `local_image` inputs must be granted through `image_attachments`; others are refused.
+- Realtime output guardrails also check text below the debounce threshold when the turn ends.
+- `SqlxSession` reads rows in insertion (`id`) order; its index is `idx_<m>_session_id`.
+- Sandbox memory orders offset `updated_at` timestamps by UTC instant.
+- Docker refuses in-container storage mounts (and custom mount strategies that ask for container
+  privileges) instead of creating the container with `SYS_ADMIN`, `/dev/fuse` and AppArmor
+  unconfined; resume refuses to reattach a privileged, capability-added or uninspectable
+  container. Use a Docker volume strategy or a host mount exposed through a `host_path` grant.
+- The Docker removal worker requires `max_cpu_seconds` on `inspect` and resolves under that budget.
+- MCP tools: the server's `tool_meta_resolver` overrides the tool's discovery `_meta` (explicit
+  `_meta` passed to `invoke_mcp_tool` still wins).
+- UnixLocal snapshots rebase an absolute in-workspace link only when it ends at a regular file.
+- Realtime sends no session tracing config while tracing is globally disabled.
+- A resumed approval turn that runs the model again keeps its tool guardrail results.
+- apply_patch moves between two names of one file stage the content owner-only (mode 0600, so
+  the moved file is 0600); backends without a native owner-only create (all but UnixLocal) refuse
+  such alias moves.
+- UnixLocal runs the workspace fingerprint script inline instead of from `/tmp/openai-agents/bin`.
+- Approving one function call "always" keeps a sibling call's explicit rejection.
+- Every session backend's history reads skip a stored JSON `null` like malformed data.
+- `AdvancedSqliteSession` migrates `branch_reservations` once per database on open (new
+  `active_since`, `clear_generation`, `is_empty` columns and a `branch_reservations_record_fill`
+  trigger on `message_structure`); the migration is one-way. An empty branch (created from its
+  first turn or popped empty) is listed, switchable and deletable until deleted or cleared;
+  `list_branches().created_at` is the reservation time; `add_items` on a deleted non-main branch
+  fails with "Branch '...' does not exist".
+- `create_branch_from_content` matches the turn inside the copy transaction.
+- A manual realtime interrupt drops the in-flight response's late audio.
+- A compaction clear that fails part-way is repaired in order instead of re-adding duplicates.
+- Strict schemas keep a `$ref` with siblings that points at one of its own ancestors as
+  `{siblings, anyOf: [{$ref}]}` instead of inlining it forever; such a schema whose retained
+  references are not `$defs`/`definitions`/`properties`/`items` chains is refused. `$ref: "#"`
+  now resolves to the root.
+- Streamed Chat Completions report the requested `tool_choice` on the response (was always
+  `"auto"`).
+- A restored RunState drops the `__fake_id__` placeholder from saved model responses and a pending
+  session write; a placeholder `previous_response_id` continues from the latest real response id.
+- A Codex `.cmd`/`.bat` wrapper on Windows is stopped with `taskkill /T /F` on cancel.
+- A `from_` directory skill is listed only when its `SKILL.md` can be read (a skills directory the
+  manifest already declared keeps it from being written).
+- Skill front matter accepts a plain description that starts on the line below its key.
+- Opt-in: Chat Completions `content_filter:<reason>` finish reasons become refusals.
+- Approval defaults: an exact per-call decision is never changed by a later `always`
+  decision (approve or reject) of the same tool, also across snapshots, for hosted MCP requests
+  and for exact decisions read from older ownerless snapshots. A name-only query answers from
+  the owner whose exact decision covers the call id.
+- Opt-in `RunConfig::run_handoff_input_guardrails`: the handoff destination's own input
+  guardrails (all blocking) check its input before its first model call. A guarded handoff whose
+  history the run cannot rebuild (conversation id, starting or inherited `previous_response_id`,
+  resumed server chain, item references, request overrides of history/input, a rewritten initial
+  context, deduplication dropping a different version) fails with a user error; the option plus
+  `call_model_input_filter` plus server-managed history fails before the run. A protected state
+  resumes only with the option (checked before anything runs, including a nested agent-tool
+  resume, whose error is never turned into a tool output); a checkpoint taken before the
+  destination's first response cannot be resumed.
+
+- The default voice model `gpt-realtime-2.1-mini` speaks each segment over a Realtime WebSocket
+  (was `gpt-4o-mini-tts` over `/audio/speech`); on it voices fable/onyx/nova and speeds outside
+  0.25-1.5 fail before connecting. Name `gpt-4o-mini-tts` explicitly to keep the Speech API.
+- The Realtime input transcription default is `gpt-live-transcribe` (was `gpt-4o-mini-transcribe`).
+- Streamable HTTP MCP no longer re-initializes an expired session (HTTP 404) behind the caller
+  and replays the request (rmcp's default `reinit_on_expired_session`): the request fails and
+  the session stays expired, as in Python. Opt in with `renew_expired_session` to renew on the
+  next operation (the failed request is still not replayed).
+- An MCP `call_tool` transport failure with an HTTP status is retried on an isolated session only
+  for 5xx (Python's rule); a 4xx such as an expired session's 404 is not replayed.
+- An isolated MCP retry keeps its session id to itself (`session_id()` reports the shared one).
+- Sandbox hydration clears setuid/setgid bits from tar entries (sticky and directory bits kept).
+- UnixLocal runs each exec in its own process group and kills the group on timeout/cancel.
+- apply_patch: a failing operation keeps the earlier operations' output ahead of the error.
+
+Known gaps (Python behaviour not reproduced):
+- A2A client: `Task`/`Message` check only ids, context, state, role and part content (the rest is
+  kept as raw JSON, not parsed as protobuf); there is no "card client must not be the RPC client"
+  identity check (two builders are always two clients); blank content is an `A2AError` with reason
+  `request` where Python raises `ValueError`.
+- Local MCP approval: a listing that fails before an approved call is sent does not log the
+  uncertain-delivery warning (Python's does; nothing was sent).
+- Local MCP approval policy: a tool bound to a policy is approved only live and per call, but
+  Rust approval items carry no process-local request id (`ToolApprovalItem` is a public
+  all-fields struct), so Python's "Use the local MCP approval request issued by this run" check is
+  not reproduced; protection is keyed by call id in the run context instead, and a call id still
+  open on the context is refused. Fails closed where it differs: a nested run that repeats the id
+  of an outer protected call is refused, and so is the id of a protected call an earlier run on the
+  same context completed (Python skips it as a replay; the id of a completed call without a policy
+  is free again, and a policy-bound call reusing it asks). More permissive than Python: a resumed
+  run recognizes the approved server by name, tool and definition, not by instance, so replacing
+  it in the same process with another server of the same name and tool definition is not refused
+  (a realtime session does compare the instance). The definition
+  digest covers the fields `MCPTool` keeps (no `outputSchema`, `icons`, `execution`), so a tool
+  declaring those digests differently than in Python and a cross-SDK resume fails closed. Python's
+  "Restore the original local MCP approval policy before saving." check is not reproduced.
+- Docker directory listings convert non-UTF-8 names lossily; the Windows host-name check of the
+  listing is not exercised on this (macOS) host.
+- The streamed failure stage matches the final error by its text, not object identity.
+- A waiting voice producer's `failed` check is redundant with the dispatcher's refusal of new
+  segments (mutant survives); it only stops the producer reading the workflow early.
+- Realtime TTS has no dedicated cancellation test (dropping the stream drops the socket).
+- Thin tests: InstrumentedSession `read_for_availability`, computer/apply_patch cancellation,
+  guardrail `with_caller_verdict(None)`, Codex non-BrokenPipe write error, UnixLocal canonicalize
+  cleanup; debug-build stack margin is thin.
+- An immediately cancelled stream marks the agent span with an error.
+- MCP structured text uses compact JSON spacing.
+- Open decision for the user: tungstenite trace logging (see 9b04f31e0).
+- MCP renewal: a session id pinned in `headers` is impossible (rmcp refuses the header), so
+  Python's pinned mode is n/a.
+- Nested agent-tool checkpoints are read only from the `rust` key, not Python `agent_run_state`.
+- The advanced SQLite session omits Python's `INDEXED BY` hints.
+- A `model_settings_mut` write that leaves `reasoning`/`verbosity` equal to the default still counts
+  as a default (Python tracks the assignment and then refuses the colliding raw argument).
+- A detached checkpoint whose handoff filter rewrote a completed call does not restore from JSON
+  (same as Python); the live state resumes.
+- A Rust-written approval default carries no Python `sticky_scope` (Rust binds it with its own
+  capability fingerprint), so Python resuming a Rust snapshot asks again for new calls the
+  default would cover. Fails closed; predates this sync. Exact decisions, the default for
+  pending calls and the handoff marker cross over in both directions (checked by hand).
+
 ## 0.24.4 (2026-11-03)
 
 - Sessions: 0.24.3 made `RunResult::input` report the session-prepared input, but kept reporting it after a handoff

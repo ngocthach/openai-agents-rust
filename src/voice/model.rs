@@ -108,7 +108,7 @@ pub struct TTSModelSettings {
     pub instructions: String,
     /// Splits the generated text into chunks that are spoken as they arrive.
     pub text_splitter: TextSplitter,
-    /// Reading speed, between 0.25 and 4.0.
+    /// Reading speed. OpenAI Realtime supports 0.25 to 1.5; the Speech API supports 0.25 to 4.0.
     pub speed: Option<f32>,
 }
 

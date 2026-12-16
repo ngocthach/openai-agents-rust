@@ -247,67 +247,40 @@ async fn box_mounts_with_the_rclone_volume_driver() {
     );
 }
 
-/// The `docker create` arguments for a manifest holding `entry` at `data`.
-async fn create_args(entry: Entry) -> Vec<String> {
-    let recorder = Arc::new(Recorder::default());
-    let client = DockerSandboxClient::new().with_runner(recorder.clone());
-    client
-        .create(Some(
-            Manifest::new().with_entry("nested", Entry::dir().with_child("data", entry)),
-        ))
-        .await
-        .expect("create");
-    let calls = recorder.calls.lock().expect("calls");
-    calls[0].clone()
-}
-
-/// Python: `test_manifest_requires_fuse_detects_nested_mounts` and
-/// `test_docker_create_container_grants_fuse_for_in_container_rclone_mount`. A FUSE mount nested
-/// inside a directory entry still earns the device, the capability and the AppArmor opt-out.
+/// Docker never grants an in-container mount helper the privileges it needs, so a FUSE or an
+/// NFS-style mount is refused even when it is nested inside a directory entry, before any
+/// `docker` command runs.
 #[tokio::test]
-async fn a_nested_fuse_mount_grants_the_fuse_device() {
+async fn a_nested_in_container_mount_is_refused() {
     let mut azure = AzureBlobMount::new("account", "container");
     azure.account_key = Some("key".to_string());
-    let argv = create_args(Entry::mount(Mount::new(Arc::new(
-        ConfiguredMountStrategy::blobfuse(azure),
-    ))))
-    .await;
-
-    assert!(
-        argv.windows(2).any(|w| w == ["--device", "/dev/fuse"]),
-        "{argv:?}"
-    );
-    assert!(
-        argv.windows(2).any(|w| w == ["--cap-add", "SYS_ADMIN"]),
-        "{argv:?}"
-    );
-    assert!(
-        argv.windows(2)
-            .any(|w| w == ["--security-opt", "apparmor:unconfined"]),
-        "{argv:?}"
-    );
-}
-
-/// Python: `test_docker_create_container_grants_sys_admin_for_s3_files_mount`. An NFS-style mount
-/// needs `CAP_SYS_ADMIN` but not the FUSE device.
-#[tokio::test]
-async fn an_s3_files_mount_grants_sys_admin_without_the_fuse_device() {
-    let argv = create_args(Entry::mount(Mount::new(Arc::new(
-        ConfiguredMountStrategy::s3files(S3FilesMount {
-            file_system_id: "fs-1234567890abcdef0".to_string(),
-            ..Default::default()
-        }),
-    ))))
-    .await;
-
-    assert!(
-        argv.windows(2).any(|w| w == ["--cap-add", "SYS_ADMIN"]),
-        "{argv:?}"
-    );
-    assert!(
-        argv.windows(2)
-            .any(|w| w == ["--security-opt", "apparmor:unconfined"]),
-        "{argv:?}"
-    );
-    assert!(!argv.iter().any(|a| a == "--device"), "{argv:?}");
+    let mounts = [
+        ("fuse", ConfiguredMountStrategy::blobfuse(azure)),
+        (
+            "s3-files",
+            ConfiguredMountStrategy::s3files(S3FilesMount {
+                file_system_id: "fs-1234567890abcdef0".to_string(),
+                ..Default::default()
+            }),
+        ),
+    ];
+    for (kind, strategy) in mounts {
+        let recorder = Arc::new(Recorder::default());
+        let client = DockerSandboxClient::new().with_runner(recorder.clone());
+        let entry = Entry::mount(Mount::new(Arc::new(strategy)));
+        let error = client
+            .create(Some(
+                Manifest::new().with_entry("nested", Entry::dir().with_child("data", entry)),
+            ))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{kind}: create must be refused"));
+        assert!(
+            error
+                .message
+                .contains("Docker does not support in-container storage mounts"),
+            "{kind}: {error}"
+        );
+        assert!(recorder.calls.lock().expect("calls").is_empty(), "{kind}");
+    }
 }

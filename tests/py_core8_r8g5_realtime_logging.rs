@@ -6,7 +6,10 @@
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use openai_agents_sdk::debug::{reset_dont_log_model_data, set_dont_log_model_data};
+use openai_agents_sdk::debug::{
+    reset_dont_log_model_data, reset_dont_log_tool_data, set_dont_log_model_data,
+    set_dont_log_tool_data,
+};
 use openai_agents_sdk::realtime::{
     RealtimeModel, RealtimeModelEvent, RealtimeModelEvents, RealtimeModelSendEvent,
 };
@@ -46,8 +49,17 @@ fn sink() -> &'static LogSink {
 struct PolicyGuard;
 
 impl PolicyGuard {
-    fn set(model_redacted: bool) -> Self {
-        set_dont_log_model_data(model_redacted);
+    /// Set both redaction flags: these logs carry model and tool data, so either one hides them.
+    fn set(redacted: bool) -> Self {
+        set_dont_log_model_data(redacted);
+        set_dont_log_tool_data(redacted);
+        PolicyGuard
+    }
+
+    /// Log model data but redact tool data.
+    fn tool_data_only() -> Self {
+        set_dont_log_model_data(false);
+        set_dont_log_tool_data(true);
         PolicyGuard
     }
 }
@@ -55,6 +67,7 @@ impl PolicyGuard {
 impl Drop for PolicyGuard {
     fn drop(&mut self) {
         reset_dont_log_model_data();
+        reset_dont_log_tool_data();
     }
 }
 
@@ -97,12 +110,17 @@ async fn emitted_until_error(events: &mut RealtimeModelEvents) -> Vec<RealtimeMo
 }
 
 #[tokio::test]
-async fn an_invalid_server_event_follows_the_model_data_policy() {
+async fn an_invalid_server_event_follows_the_model_and_tool_data_policy() {
     let _turn = SERIAL.lock().await;
     let sink = sink();
 
-    for redacted in [true, false] {
-        let _policy = PolicyGuard::set(redacted);
+    // Redacting tool data alone hides the detail too, as the event can carry tool data.
+    for (redacted, tool_only) in [(true, false), (true, true), (false, false)] {
+        let _policy = if tool_only {
+            PolicyGuard::tool_data_only()
+        } else {
+            PolicyGuard::set(redacted)
+        };
         sink.0.lock().unwrap().clear();
         let mut server = MockRealtimeServer::start().await;
         let (model, mut events) = connect(&server, None, None).await;
@@ -156,12 +174,17 @@ async fn an_invalid_server_event_follows_the_model_data_policy() {
 }
 
 #[tokio::test]
-async fn a_raw_message_conversion_failure_follows_the_model_data_policy() {
+async fn a_raw_message_conversion_failure_follows_the_model_and_tool_data_policy() {
     let _turn = SERIAL.lock().await;
     let sink = sink();
 
-    for redacted in [true, false] {
-        let _policy = PolicyGuard::set(redacted);
+    // Redacting tool data alone hides the detail too, as the event can carry tool data.
+    for (redacted, tool_only) in [(true, false), (true, true), (false, false)] {
+        let _policy = if tool_only {
+            PolicyGuard::tool_data_only()
+        } else {
+            PolicyGuard::set(redacted)
+        };
         let mut server = MockRealtimeServer::start().await;
         let (model, _events) = connect(&server, None, None).await;
         let _ = server.next_frame("session.update").await;
@@ -199,5 +222,105 @@ async fn a_raw_message_conversion_failure_follows_the_model_data_policy() {
         }
         model.close().await.unwrap();
         server.stop();
+    }
+}
+
+/// Python: `test_item_diagnostics_respect_data_logging_policy`. A skipped interrupt or truncate
+/// logs the item ID only when model data may be logged, cut to 128 characters and escaped so it
+/// cannot split or forge a log line.
+#[tokio::test]
+async fn skipped_truncate_logs_follow_the_model_data_policy() {
+    use openai_agents_sdk::realtime::{RealtimeInterrupt, RealtimePlaybackTracker};
+
+    let _turn = SERIAL.lock().await;
+    let sink = sink();
+    let item_id = format!("synthetic-item\n\t\u{2028}{}omitted-tail", "x".repeat(140));
+    let head: String = item_id.chars().take(128).collect();
+    let shown = format!("'{}'", head.escape_default());
+
+    for branch in ["missing-position", "negative-position", "complete-playback"] {
+        for redacted in [true, false] {
+            let _policy = PolicyGuard::set(redacted);
+            let tracker = RealtimePlaybackTracker::shared();
+            let mut server = MockRealtimeServer::start().await;
+            let (model, mut events) = connect(&server, None, Some(tracker.clone())).await;
+            let _ = server.next_frame("session.update").await;
+            // Two bytes of PCM16 audio for the item, so its length is known.
+            server.push(json!({
+                "type": "response.output_audio.delta",
+                "event_id": "event_audio",
+                "response_id": "response_synthetic",
+                "item_id": item_id,
+                "output_index": 0,
+                "content_index": 0,
+                "delta": base64_encode(&[0, 0]),
+            }));
+            server.push(json!({"type": "input_audio_buffer.cleared", "event_id": "barrier"}));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(event) = events.recv().await {
+                    if matches!(&event, RealtimeModelEvent::Other { data }
+                        if data["type"] == "input_audio_buffer.cleared")
+                    {
+                        return;
+                    }
+                }
+            })
+            .await
+            .expect("the barrier arrived");
+            match branch {
+                "negative-position" => tracker.on_play_ms(&item_id, 0, -1.0),
+                "complete-playback" => tracker.on_play_ms(&item_id, 0, 1.0),
+                _ => {}
+            }
+            sink.0.lock().unwrap().clear();
+
+            if branch == "complete-playback" {
+                server.push(json!({
+                    "type": "input_audio_buffer.speech_started",
+                    "event_id": "event_synthetic",
+                    "audio_start_ms": 0,
+                    "item_id": "user_synthetic",
+                }));
+                server.push(json!({"type": "input_audio_buffer.cleared", "event_id": "barrier"}));
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while let Some(event) = events.recv().await {
+                        if matches!(&event, RealtimeModelEvent::Other { data }
+                            if data["type"] == "input_audio_buffer.cleared")
+                        {
+                            return;
+                        }
+                    }
+                })
+                .await
+                .expect("the barrier arrived");
+            } else {
+                model
+                    .send_event(RealtimeModelSendEvent::Interrupt(RealtimeInterrupt {
+                        playback_only: true,
+                        ..Default::default()
+                    }))
+                    .await
+                    .unwrap();
+            }
+
+            let case = format!("{branch} redacted={redacted}");
+            let messages: Vec<String> = sdk_lines(sink)
+                .into_iter()
+                .filter(|line| line.contains("Skipping"))
+                .collect();
+            assert_eq!(messages.len(), 1, "{case}: {messages:?}");
+            let message = &messages[0];
+            for raw in ['\n', '\t', '\u{2028}'] {
+                assert!(!message.contains(raw), "{case}: {message}");
+            }
+            assert!(!message.contains("omitted-tail"), "{case}: {message}");
+            if redacted || branch == "missing-position" {
+                assert!(!message.contains("synthetic-item"), "{case}: {message}");
+            } else {
+                assert!(message.contains(&shown), "{case}: {message}");
+            }
+            model.close().await.unwrap();
+            server.stop();
+        }
     }
 }

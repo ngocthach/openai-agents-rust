@@ -296,7 +296,7 @@ async fn replaces_logical_history_case(streamed: bool, mode: CompactionMode) {
 
     let requests = captured.lock().unwrap().clone();
     assert_eq!(requests.len(), 1, "{case}");
-    assert_eq!(requests[0].body["model"], json!("gpt-4.1"), "{case}");
+    assert_eq!(requests[0].body["model"], json!("gpt-6-luna"), "{case}");
     match mode {
         CompactionMode::Input => {
             let sent = requests[0].body["input"].as_array().unwrap().clone();

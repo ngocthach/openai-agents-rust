@@ -22,7 +22,7 @@ struct InventoryOutput {
     available_units: i64,
 }
 
-const DEFAULT_ERROR: &str = "An error occurred while running the tool. Please try again.";
+const DEFAULT_ERROR: &str = "An error occurred while running the tool.";
 
 fn setup() -> Arc<FakeModel> {
     openai_agents_sdk::tracing::set_tracing_disabled(true);

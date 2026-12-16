@@ -218,15 +218,15 @@ impl SandboxEditor {
         }
 
         let staging = staging_path(destination);
-        let staged = async {
-            self.write_text(&staging, text).await?;
-            self.session.mv_as(&staging, destination, user).await?;
-            Ok::<_, AgentsError>(())
-        }
-        .await;
-        if let Err(error) = staged {
+        // The copied content may come from a private file, so the stage is owner-only from the
+        // moment it is created. A failed creation does not prove this call owns the name, so a
+        // partial private stage is left rather than risk deleting another writer's entry.
+        self.session
+            .write_new_private_file(&staging, text.as_bytes(), user)
+            .await?;
+        if let Err(error) = self.session.mv_as(&staging, destination, user).await {
             let _ = self.session.rm_as(&staging, false, user).await;
-            return Err(error);
+            return Err(error.into());
         }
         let same_entry = self
             .session

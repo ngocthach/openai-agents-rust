@@ -23,6 +23,13 @@ use crate::model_settings::ToolChoice;
 use crate::tracing::{Span, SpanData, generation_span};
 use crate::usage::Usage;
 
+/// Why a non-streaming call failed when the provider answered with an event stream. Port of the
+/// note on Python's error for the same case.
+const UNEXPECTED_EVENT_STREAM: &str = "Expected a ChatCompletion for a non-streaming Chat \
+     Completions request, but the provider returned an event stream. Remove any 'stream' \
+     override from ModelSettings.extra_args. Configure the provider to return a non-streaming \
+     completion or use Runner::run_streamed().";
+
 /// Provider marker stored on reasoning items that came from a `reasoning` (not
 /// `reasoning_content`) field.
 const REASONING_FIELD_KEY: &str = "_chat_completions_reasoning_field";
@@ -111,6 +118,7 @@ pub struct OpenAIChatCompletionsModel {
     message_transform: Option<ChatMessageTransform>,
     preserve_thinking_blocks: bool,
     buffer_streamed_tool_calls: bool,
+    recognize_extended_content_filter: bool,
     body_transform: Option<ChatBodyTransform>,
     chat_path: String,
     /// Each unsupported-feature warning is emitted once per model, as in Python.
@@ -138,6 +146,7 @@ impl OpenAIChatCompletionsModel {
             message_transform: None,
             preserve_thinking_blocks: false,
             buffer_streamed_tool_calls: false,
+            recognize_extended_content_filter: false,
             body_transform: None,
             chat_path: DEFAULT_CHAT_PATH.to_string(),
             warned_unsupported: Arc::new([
@@ -169,6 +178,18 @@ impl OpenAIChatCompletionsModel {
     /// Mirrors `buffer_streamed_tool_calls`; off by default, as in Python.
     pub fn with_buffer_streamed_tool_calls(mut self, buffer: bool) -> Self {
         self.buffer_streamed_tool_calls = buffer;
+        self
+    }
+
+    /// Treat `content_filter` and `content_filter:<reason>` (as Gemini reports a safety block)
+    /// as a refusal when the provider returns no text, refusal or tool call, including a missing
+    /// message or delta, for streamed and non-streamed responses. A known block code such as
+    /// `SAFETY` appears in the refusal; any other suffix is left out.
+    ///
+    /// Off by default: then only a bare `content_filter` with a present but empty message, or a
+    /// stream with no output, becomes a refusal, and a missing message keeps its empty output.
+    pub fn with_recognize_extended_content_filter(mut self, recognize: bool) -> Self {
+        self.recognize_extended_content_filter = recognize;
         self
     }
 
@@ -421,13 +442,25 @@ impl OpenAIChatCompletionsModel {
         put("top_p", s.top_p.map(|v| json!(v)));
         put("frequency_penalty", s.frequency_penalty.map(|v| json!(v)));
         put("presence_penalty", s.presence_penalty.map(|v| json!(v)));
-        put("max_tokens", s.max_tokens.map(|v| json!(v)));
+        // The official API takes `max_completion_tokens`; explicit token fields, a custom body
+        // and predicted outputs (which do not support it) keep `max_tokens`.
+        let explicit_token_fields = s.extra_args.as_ref().is_some_and(|e| {
+            ["max_tokens", "max_completion_tokens", "prediction"]
+                .iter()
+                .any(|k| e.contains_key(*k))
+        });
+        let token_field =
+            if self.client.is_openai_api() && s.extra_body.is_none() && !explicit_token_fields {
+                "max_completion_tokens"
+            } else {
+                "max_tokens"
+            };
+        put(token_field, s.max_tokens.map(|v| json!(v)));
         let mut reasoning_effort = s.reasoning.as_ref().and_then(|r| r.effort.clone());
         // These models require non-reasoning mode for Chat Completions function tools.
         // Caller-provided effort overrides stay unchanged.
         if reasoning_effort.is_none()
-            && matches!(self.model.as_str(), "gpt-6-sol" | "gpt-6-luna")
-            && has_tools
+            && tools_require_non_reasoning_mode(&self.model, has_tools)
             && !s
                 .extra_args
                 .as_ref()
@@ -526,6 +559,18 @@ impl OpenAIChatCompletionsModel {
             )),
             req.tracing.is_disabled(),
         );
+        // The offered tools (handoffs included) are data: recorded only when tracing includes it.
+        if include
+            && let Some(tools) = body
+                .get("tools")
+                .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
+        {
+            span.update_data(|d| {
+                if let SpanData::Generation { tools: slot, .. } = d {
+                    *slot = Some(tools.clone());
+                }
+            });
+        }
         span.start();
         span
     }
@@ -552,6 +597,21 @@ pub fn convert_chat_tool_choice(tc: &ToolChoice) -> Value {
         }
         ToolChoice::Named(n) => json!({"type": "function", "function": {"name": n}}),
         ToolChoice::Mcp(m) => json!({"type": "function", "function": {"name": m.name}}),
+    }
+}
+
+/// The Responses `tool_choice` that reports the request's Chat Completions selector on the
+/// streamed response: a keyword as is, a named function as `{"type": "function", "name"}`
+/// (whatever the function is called, even `web_search`), and `auto` when none was sent. Port
+/// of `Converter.convert_tool_choice_for_response`.
+pub(crate) fn response_tool_choice(chat_tool_choice: Option<&Value>) -> Value {
+    match chat_tool_choice {
+        None => Value::String("auto".into()),
+        Some(Value::String(keyword)) => Value::String(keyword.clone()),
+        Some(named) => json!({
+            "type": "function",
+            "name": named.pointer("/function/name").cloned().unwrap_or(Value::Null),
+        }),
     }
 }
 
@@ -919,6 +979,30 @@ fn is_output_message(v: &Value) -> bool {
     })
 }
 
+/// A run state wraps a plain assistant string in one `output_text` part when it checkpoints.
+/// Turn that back into the easy message it was, so a following tool call starts its own
+/// assistant message instead of joining this one.
+fn restore_checkpointed_assistant_text(v: &Value) -> Option<Value> {
+    let obj = v.as_object()?;
+    if obj.contains_key("type")
+        || obj.get("role").and_then(Value::as_str) != Some("assistant")
+        || obj.get("status").and_then(Value::as_str) != Some("completed")
+    {
+        return None;
+    }
+    let [part] = obj.get("content")?.as_array()?.as_slice() else {
+        return None;
+    };
+    if part.get("type").and_then(Value::as_str) != Some("output_text") {
+        return None;
+    }
+    let text = part.get("text")?.as_str()?;
+    let mut easy = obj.clone();
+    easy.remove("status");
+    easy.insert("content".into(), Value::String(text.to_string()));
+    Some(Value::Object(easy))
+}
+
 /// The role of an easy-input message, if the item is one.
 /// Port of `Converter.maybe_easy_input_message`.
 fn easy_input_role(v: &Value) -> Option<&str> {
@@ -1008,6 +1092,8 @@ pub fn items_to_messages_with(
         result.push(json!({"role": "system", "content": s}));
     }
     let mut current: Option<Map<String, Value>> = None;
+    // Hosted file searches by the index their assistant message takes in `result`.
+    let mut file_searches: Vec<(usize, Value)> = Vec::new();
     fn flush(
         result: &mut Vec<Value>,
         current: &mut Option<Map<String, Value>>,
@@ -1032,7 +1118,14 @@ pub fn items_to_messages_with(
         }
     }
     for item in items {
-        let v = &item.0;
+        let restored;
+        let v = match restore_checkpointed_assistant_text(&item.0) {
+            Some(easy) => {
+                restored = easy;
+                &restored
+            }
+            None => &item.0,
+        };
         if let Some(role) = easy_input_role(v) {
             flush(&mut result, &mut current, &mut pending, true);
             let content = v.get("content").cloned().unwrap_or(Value::Null);
@@ -1153,6 +1246,8 @@ pub fn items_to_messages_with(
         let ty = v.get("type").and_then(Value::as_str);
         match ty {
             Some("file_search_call") => {
+                // The pending assistant message is pushed next, at this index.
+                file_searches.push((result.len(), v.get("id").cloned().unwrap_or(Value::Null)));
                 let asst = current.get_or_insert_with(new_assistant_message);
                 pending.apply(asst);
                 let call = json!({
@@ -1279,7 +1374,32 @@ pub fn items_to_messages_with(
         }
     }
     flush(&mut result, &mut current, &mut pending, true);
-    Ok(result)
+    if file_searches.is_empty() {
+        return Ok(result);
+    }
+    // A hosted file search has no output item of its own, but every tool call needs a reply.
+    // Explicit replies are kept; a missing one gets the placeholder, so the retrieved file
+    // contents never reach another model.
+    let explicit: Vec<Value> = result
+        .iter()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+        .filter_map(|m| m.get("tool_call_id").cloned())
+        .collect();
+    let mut messages = Vec::with_capacity(result.len() + file_searches.len());
+    let mut searches = file_searches.into_iter().peekable();
+    for (index, message) in result.into_iter().enumerate() {
+        messages.push(message);
+        while let Some((_, id)) = searches.next_if(|(at, _)| *at == index) {
+            if !explicit.contains(&id) {
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": OMITTED_TOOL_OUTPUT_PLACEHOLDER,
+                }));
+            }
+        }
+    }
+    Ok(messages)
 }
 
 /// A fresh assistant message that tool calls attach to.
@@ -1424,6 +1544,11 @@ fn tool_call_provider_data(call: &Value, base: &Map<String, Value>) -> Map<Strin
 
 /// Normalize a Chat Completions `usage` payload. A null count is zero, and the request counts
 /// even when the provider omits usage entirely.
+/// Whether `model` needs non-reasoning mode to call function tools over Chat Completions.
+fn tools_require_non_reasoning_mode(model: &str, has_tools: bool) -> bool {
+    has_tools && matches!(model, "gpt-6-sol" | "gpt-6-luna")
+}
+
 fn chat_usage(usage: Option<&Value>) -> Usage {
     let Some(u) = usage.filter(|u| !u.is_null()) else {
         return Usage {
@@ -1487,6 +1612,26 @@ pub fn parse_chat_completion_as(
     strict_feature_validation: bool,
     provider_model: &str,
 ) -> Result<ModelResponse> {
+    parse_completion(
+        v,
+        request_id,
+        preserve_raw_usage,
+        strict_feature_validation,
+        provider_model,
+        false,
+    )
+}
+
+/// [`parse_chat_completion_as`], optionally recognizing `content_filter:<reason>` finish
+/// reasons (see [`OpenAIChatCompletionsModel::with_recognize_extended_content_filter`]).
+fn parse_completion(
+    v: &Value,
+    request_id: Option<String>,
+    preserve_raw_usage: bool,
+    strict_feature_validation: bool,
+    provider_model: &str,
+    recognize_extended_content_filter: bool,
+) -> Result<ModelResponse> {
     if v.get("choices")
         .and_then(Value::as_array)
         .map(Vec::is_empty)
@@ -1520,24 +1665,32 @@ pub fn parse_chat_completion_as(
                 .map(Vec::is_empty)
                 .unwrap_or(true)
     };
-    // Some providers signal a filtered completion only through finish_reason="content_filter"
-    // and an otherwise empty message. Preserve that terminal signal as a refusal.
-    if finish_reason == Some("content_filter")
-        && !message.is_null()
-        && is_empty_turn(&message)
-        && let Some(obj) = message.as_object_mut()
+    // Some providers signal a filtered completion only through a content-filter finish reason
+    // and an empty (or, when opted in, missing) message. Preserve that signal as a refusal.
+    if !choice.is_null()
+        && (!message.is_null() || recognize_extended_content_filter)
+        && let Some(refusal) =
+            content_filter_refusal(finish_reason, recognize_extended_content_filter)
     {
-        obj.insert(
-            "refusal".into(),
-            json!("Response withheld by the provider's content filter."),
-        );
+        if message.is_null() {
+            message = json!({"role": "assistant", "refusal": refusal});
+        } else if is_empty_turn(&message)
+            && let Some(obj) = message.as_object_mut()
+        {
+            obj.insert("refusal".into(), json!(refusal));
+        }
     }
     // A completion truncated before any visible token is budget exhaustion, not a refusal.
     if finish_reason == Some("length") && !message.is_null() && is_empty_turn(&message) {
-        return Err(AgentsError::model_behavior(
+        let error = AgentsError::model_behavior(
             "Chat Completions response terminated with finish_reason='length' but produced no \
              assistant text, tool call, or refusal.",
-        ));
+        );
+        // The truncated completion still consumed tokens; the run counts them.
+        return Err(match v.get("usage").filter(|u| !u.is_null()) {
+            Some(usage) => error.with_terminal_usage(chat_usage(Some(usage))),
+            None => error,
+        });
     }
     let message = message;
     let mut output = Vec::new();
@@ -1703,6 +1856,40 @@ pub fn parse_chat_completion_as(
 
 /// Refusal text synthesized when a provider reports `content_filter` with no output.
 const CONTENT_FILTER_REFUSAL: &str = "Response withheld by the provider's content filter.";
+
+/// Block codes a `content_filter:<code>` finish reason may echo into the refusal. Refusals
+/// reach errors, traces and history, so any other suffix is left out.
+const CONTENT_FILTER_CODES: [&str; 11] = [
+    "SAFETY",
+    "RECITATION",
+    "LANGUAGE",
+    "OTHER",
+    "BLOCKLIST",
+    "PROHIBITED_CONTENT",
+    "SPII",
+    "IMAGE_SAFETY",
+    "IMAGE_PROHIBITED_CONTENT",
+    "IMAGE_RECITATION",
+    "IMAGE_OTHER",
+];
+
+/// The refusal text for a content-filter finish reason, or `None` when it is not one.
+/// `content_filter:<reason>` is recognized only when `extended` is set.
+fn content_filter_refusal(finish_reason: Option<&str>, extended: bool) -> Option<String> {
+    let reason = finish_reason?;
+    if reason == "content_filter" {
+        return Some(CONTENT_FILTER_REFUSAL.to_string());
+    }
+    let code = reason
+        .strip_prefix("content_filter:")
+        .filter(|_| extended)?;
+    let code = code.trim();
+    Some(if CONTENT_FILTER_CODES.contains(&code) {
+        format!("Response withheld by the provider's content filter ({code}).")
+    } else {
+        CONTENT_FILTER_REFUSAL.to_string()
+    })
+}
 
 /// Python truthiness of a JSON value.
 /// Flatten a provider's plaintext reasoning field to text: a string as-is, an object to its
@@ -2025,6 +2212,7 @@ struct StreamOptions {
     strict_feature_validation: bool,
     raise_on_length_truncation: bool,
     require_finish_reason: bool,
+    recognize_extended_content_filter: bool,
     /// The skeleton `response` object announced by `response.created`.
     base_response: Value,
 }
@@ -2048,7 +2236,8 @@ struct ChatStreamHandler {
     usage: Option<Value>,
     message_index: Option<usize>,
     call_indexes: BTreeMap<u64, usize>,
-    saw_content_filter: bool,
+    /// The refusal a content-filter finish reason implies, used if the stream emits nothing.
+    content_filter_refusal: Option<String>,
     saw_length: bool,
     saw_finish_reason: bool,
 }
@@ -2072,7 +2261,7 @@ impl ChatStreamHandler {
             usage: None,
             message_index: None,
             call_indexes: BTreeMap::new(),
-            saw_content_filter: false,
+            content_filter_refusal: None,
             saw_length: false,
             saw_finish_reason: false,
         }
@@ -2317,10 +2506,12 @@ impl ChatStreamHandler {
         };
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
             self.saw_finish_reason = true;
-            if reason == "content_filter" {
-                self.saw_content_filter = true;
-            } else if reason == "length" {
+            if reason == "length" {
                 self.saw_length = true;
+            } else if let Some(refusal) =
+                content_filter_refusal(Some(reason), self.opts.recognize_extended_content_filter)
+            {
+                self.content_filter_refusal = Some(refusal);
             }
         }
         let Some(delta) = choice.get("delta").filter(|d| !d.is_null()) else {
@@ -2615,6 +2806,7 @@ impl ChatStreamHandler {
             call.provider_data = Some(pd);
         }
         // Start streaming as soon as the name and call id are known.
+        let mut delta = arguments.to_string();
         if !self.calls[pos].streaming
             && !self.calls[pos].name.is_empty()
             && !self.calls[pos].call_id.is_empty()
@@ -2627,12 +2819,22 @@ impl ChatStreamHandler {
                 json!({"type": "response.output_item.added", "item": item,
                        "output_index": output_index}),
             );
+            // The first delta carries the fragments buffered before the call could start. An
+            // indexed call owns all of them; without an index, fragments can belong to different
+            // calls, so only a chunk that names the call and brings arguments flushes them.
+            let has_id = tc
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|i| !i.is_empty());
+            if tc.get("index").is_some_and(|i| !i.is_null()) || (has_id && !arguments.is_empty()) {
+                delta = self.calls[pos].arguments.clone();
+            }
         }
-        if self.calls[pos].streaming && !arguments.is_empty() {
+        if self.calls[pos].streaming && !delta.is_empty() {
             let output_index = self.call_output_index(index);
             self.emit(
                 out,
-                json!({"type": "response.function_call_arguments.delta", "delta": arguments,
+                json!({"type": "response.function_call_arguments.delta", "delta": delta,
                        "item_id": FAKE_RESPONSES_ID, "output_index": output_index}),
             );
         }
@@ -2649,10 +2851,7 @@ impl ChatStreamHandler {
             "input_tokens": usage.input_tokens,
             "output_tokens": usage.output_tokens,
             "total_tokens": usage.total_tokens,
-            "input_tokens_details": {
-                "cached_tokens": usage.input_tokens_details.cached_tokens,
-                "cache_write_tokens": usage.input_tokens_details.cache_write_tokens,
-            },
+            "input_tokens_details": usage.input_tokens_details.to_python_json(),
             "output_tokens_details": {
                 "reasoning_tokens": usage.output_tokens_details.reasoning_tokens,
             },
@@ -2706,12 +2905,12 @@ impl ChatStreamHandler {
     /// Close the stream: terminal events, then `response.completed`.
     fn finish(&mut self, out: &mut Vec<Value>) -> Result<()> {
         // A content-filtered turn with no emitted output becomes an explicit refusal.
-        if self.saw_content_filter
+        if let Some(refusal) = self.content_filter_refusal.clone()
             && self.text.is_none()
             && self.refusal.is_none()
             && self.calls.is_empty()
         {
-            self.refusal = Some((0, CONTENT_FILTER_REFUSAL.to_string()));
+            self.refusal = Some((0, refusal.clone()));
             self.start_message(out);
             let output_index = self.message_output_index();
             self.emit(
@@ -2723,7 +2922,7 @@ impl ChatStreamHandler {
             self.emit(
                 out,
                 json!({"type": "response.refusal.delta", "content_index": 0,
-                       "delta": CONTENT_FILTER_REFUSAL, "item_id": FAKE_RESPONSES_ID,
+                       "delta": refusal, "item_id": FAKE_RESPONSES_ID,
                        "output_index": output_index}),
             );
         }
@@ -2739,10 +2938,15 @@ impl ChatStreamHandler {
             && self.refusal.is_none()
             && self.calls.is_empty()
         {
-            return Err(AgentsError::model_behavior(
+            let error = AgentsError::model_behavior(
                 "Chat Completions stream terminated with finish_reason='length' but produced no \
                  assistant text, tool call, or refusal.",
-            ));
+            );
+            // The truncated completion still consumed tokens; the run counts them.
+            return Err(match self.usage.as_ref() {
+                Some(usage) => error.with_terminal_usage(chat_usage(Some(usage))),
+                None => error,
+            });
         }
 
         self.finalize_thinking_blocks();
@@ -2880,6 +3084,9 @@ pub struct ChatStreamOptions {
     pub raise_on_length_truncation: bool,
     /// Require a provider finish reason for choice zero (official OpenAI endpoint only).
     pub require_finish_reason: bool,
+    /// Also treat `content_filter:<reason>` as a refusal (see
+    /// [`OpenAIChatCompletionsModel::with_recognize_extended_content_filter`]).
+    pub recognize_extended_content_filter: bool,
 }
 
 /// Convert Chat Completions stream chunks into Responses stream events, without any transport.
@@ -2893,6 +3100,7 @@ pub fn handle_chat_stream_chunks(
         strict_feature_validation: options.strict_feature_validation,
         raise_on_length_truncation: options.raise_on_length_truncation,
         require_finish_reason: options.require_finish_reason,
+        recognize_extended_content_filter: options.recognize_extended_content_filter,
         base_response: json!({"id": FAKE_RESPONSES_ID, "object": "response",
             "status": "in_progress", "model": "fake-model", "output": [], "tools": [],
             "tool_choice": "none", "parallel_tool_calls": false}),
@@ -3014,7 +3222,7 @@ impl ChatStream {
             &error,
             self.include_data,
         );
-        crate::logger::log_model_action_error("Error streaming response", &error);
+        crate::logger::log_model_and_tool_action_error("Error streaming response", &error);
         self.span.finish();
         error
     }
@@ -3024,6 +3232,33 @@ impl ChatStream {
 impl Model for OpenAIChatCompletionsModel {
     fn supports_default_prompt_cache_key(&self) -> bool {
         self.client.is_openai_api()
+    }
+
+    /// A default reasoning effort is not sent where these models need non-reasoning mode for
+    /// function tools, or where raw extra args carry their own `reasoning_effort` /
+    /// `verbosity`.
+    fn request_settings(
+        &self,
+        settings: crate::model_settings::ModelSettings,
+        context: &crate::models::RequestSettingsContext<'_>,
+    ) -> crate::model_settings::ModelSettings {
+        let extra = |key: &str| {
+            settings
+                .extra_args
+                .as_ref()
+                .is_some_and(|e| e.contains_key(key))
+        };
+        let (reasoning, verbosity) = (
+            tools_require_non_reasoning_mode(&self.model, context.has_tools)
+                || extra("reasoning_effort"),
+            extra("verbosity"),
+        );
+        crate::models::default_models::omit_model_defaults(
+            settings,
+            context.implicit_fields,
+            reasoning,
+            verbosity,
+        )
     }
 
     fn is_chat_completions(&self) -> bool {
@@ -3041,11 +3276,12 @@ impl Model for OpenAIChatCompletionsModel {
         let result = async {
             let (value, request_id) = self
                 .client
-                .post_json(
+                .post_json_or(
                     &self.chat_path,
                     &body,
                     request.model_settings.extra_headers.as_ref(),
                     request.model_settings.extra_query.as_ref(),
+                    || AgentsError::other(UNEXPECTED_EVENT_STREAM),
                 )
                 .await?;
             // The request counts, and any reported tokens are kept on the span, even when the
@@ -3055,12 +3291,13 @@ impl Model for OpenAIChatCompletionsModel {
                     *usage = Some(chat_usage(value.get("usage")).to_span_usage());
                 }
             });
-            parse_chat_completion_as(
+            parse_completion(
                 &value,
                 request_id,
                 request.model_settings.preserve_raw_usage.unwrap_or(false),
                 self.strict_feature_validation,
                 &self.model,
+                self.recognize_extended_content_filter,
             )
         }
         .await;
@@ -3074,7 +3311,7 @@ impl Model for OpenAIChatCompletionsModel {
                     e,
                     include_data,
                 );
-                crate::logger::log_model_action_error("Error getting response", e);
+                crate::logger::log_model_and_tool_action_error("Error getting response", e);
             }
         }
         guard.disarm();
@@ -3103,7 +3340,7 @@ impl Model for OpenAIChatCompletionsModel {
                     &e,
                     request.tracing.include_data(),
                 );
-                crate::logger::log_model_action_error("Error streaming response", &e);
+                crate::logger::log_model_and_tool_action_error("Error streaming response", &e);
                 span.finish();
                 return Err(e);
             }
@@ -3113,7 +3350,7 @@ impl Model for OpenAIChatCompletionsModel {
         let mut base_response = json!({
             "id": FAKE_RESPONSES_ID, "object": "response", "status": "in_progress",
             "model": self.model, "output": [], "tools": [],
-            "tool_choice": "auto",
+            "tool_choice": response_tool_choice(body.get("tool_choice")),
             "parallel_tool_calls": has_tools && settings.parallel_tool_calls.unwrap_or(false),
         });
         if let Some(t) = settings.temperature {
@@ -3127,6 +3364,7 @@ impl Model for OpenAIChatCompletionsModel {
             strict_feature_validation: self.strict_feature_validation,
             raise_on_length_truncation: true,
             require_finish_reason: self.client.is_openai_api(),
+            recognize_extended_content_filter: self.recognize_extended_content_filter,
             base_response,
         });
         let state = ChatStream {

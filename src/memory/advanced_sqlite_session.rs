@@ -154,12 +154,59 @@ impl Ctx {
     }
 }
 
-/// Create the cross-process branch-id reservation table and backfill this session's branches.
+/// The columns `branch_reservations` has now; empty when the table does not exist yet.
+fn reservation_columns(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(branch_reservations)")
+        .map_err(sql_err)?;
+    stmt.query_map([], |r| r.get::<_, String>(1))
+        .map_err(sql_err)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(sql_err)
+}
+
+/// Bring the cross-process branch-id reservation table to the schema that records empty
+/// branches.
 ///
 /// Reservations outlive the rows of a branch, so a branch id that was used once cannot be
-/// handed out again — not even after `clear_session`, and not to a second process racing for
-/// the same name. Port of `_ensure_branch_reservations_table`.
-fn ensure_branch_reservations(conn: &Connection, ctx: &Ctx) -> Result<()> {
+/// handed out again: not after `clear_session`, and not to a second process racing for the
+/// same name. A branch with history exists through its rows; a branch without any (created
+/// from its first turn, or popped empty) exists through `is_empty`, which holds only for the
+/// clear generation recorded next to it, so a clear retires every empty branch at once.
+///
+/// The migration runs once per database file, for every session in it, under the write lock
+/// so concurrent openers do not both alter the table. Writers that predate these columns
+/// cannot retire an empty marker themselves, so a trigger retires it on their first insert,
+/// and a later delete by such a writer cannot bring the empty branch back. Port of
+/// `_init_branch_reservations`.
+fn init_branch_reservations(conn: &Connection, ctx: &Ctx) -> Result<()> {
+    if reservation_columns(conn)?.iter().any(|c| c == "is_empty") {
+        return Ok(());
+    }
+    let own_transaction = conn.is_autocommit();
+    if own_transaction {
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(sql_err)?;
+    }
+    let migrated = migrate_branch_reservations(conn, ctx);
+    if own_transaction {
+        match &migrated {
+            Ok(()) => conn.execute_batch("COMMIT").map_err(sql_err)?,
+            Err(_) => {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+        }
+    }
+    migrated
+}
+
+fn migrate_branch_reservations(conn: &Connection, ctx: &Ctx) -> Result<()> {
+    // Another opener may have finished the migration while this one waited for the lock.
+    let columns = reservation_columns(conn)?;
+    if columns.iter().any(|c| c == "is_empty") {
+        return Ok(());
+    }
+    ensure_clear_generations(conn, ctx)?;
+    let had_active_since = columns.iter().any(|c| c == "active_since");
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS branch_reservations (
             session_id TEXT NOT NULL,
@@ -168,29 +215,92 @@ fn ensure_branch_reservations(conn: &Connection, ctx: &Ctx) -> Result<()> {
          );",
     )
     .map_err(sql_err)?;
-    let missing: Option<i64> = conn
+    if !had_active_since {
+        conn.execute_batch("ALTER TABLE branch_reservations ADD COLUMN active_since TIMESTAMP")
+            .map_err(sql_err)?;
+    }
+    conn.execute_batch(
+        "ALTER TABLE branch_reservations
+            ADD COLUMN clear_generation INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE branch_reservations ADD COLUMN is_empty INTEGER NOT NULL DEFAULT 0;
+         INSERT OR IGNORE INTO branch_reservations (session_id, branch_id)
+            SELECT DISTINCT session_id, branch_id FROM message_structure;",
+    )
+    .map_err(sql_err)?;
+    if had_active_since {
+        // A timestamp in the earlier `active_since` column marks a branch created on purpose,
+        // so one without rows is an empty branch rather than a leftover id.
+        conn.execute_batch(
+            "UPDATE branch_reservations SET is_empty = 1
+             WHERE active_since IS NOT NULL AND NOT EXISTS (
+                 SELECT 1 FROM message_structure ms
+                 WHERE ms.session_id = branch_reservations.session_id
+                   AND ms.branch_id = branch_reservations.branch_id
+             );",
+        )
+        .map_err(sql_err)?;
+    }
+    // Populated branches keep their birth time; an id reserved without rows stays retired.
+    conn.execute_batch(
+        "UPDATE branch_reservations SET
+            active_since = COALESCE(active_since, (
+                SELECT MIN(created_at) FROM message_structure ms
+                WHERE ms.session_id = branch_reservations.session_id
+                  AND ms.branch_id = branch_reservations.branch_id
+            )),
+            clear_generation = COALESCE((
+                SELECT generation FROM session_clear_generations sg
+                WHERE sg.session_id = branch_reservations.session_id
+            ), 0);
+         CREATE TRIGGER IF NOT EXISTS branch_reservations_record_fill
+         AFTER INSERT ON message_structure
+         BEGIN
+            INSERT INTO branch_reservations
+                (session_id, branch_id, active_since, clear_generation, is_empty)
+            VALUES (
+                NEW.session_id, NEW.branch_id, NEW.created_at,
+                COALESCE((SELECT generation FROM session_clear_generations
+                          WHERE session_id = NEW.session_id), 0),
+                0
+            )
+            ON CONFLICT (session_id, branch_id) DO UPDATE SET
+                active_since = CASE
+                    WHEN clear_generation = excluded.clear_generation
+                    THEN COALESCE(active_since, excluded.active_since)
+                    ELSE excluded.active_since
+                END,
+                clear_generation = excluded.clear_generation,
+                is_empty = 0
+            WHERE is_empty = 1 OR active_since IS NULL
+                OR clear_generation != excluded.clear_generation;
+         END;",
+    )
+    .map_err(sql_err)
+}
+
+/// True when `branch_id` exists: it has history, or it was left empty in the current clear
+/// generation. Port of `_require_active_branch`.
+fn branch_is_active(conn: &Connection, ctx: &Ctx, branch_id: &str) -> Result<bool> {
+    let found: Option<i64> = conn
         .query_row(
-            "SELECT 1 FROM message_structure ms
-             WHERE ms.session_id = ?
-               AND NOT EXISTS (
-                   SELECT 1 FROM branch_reservations br
-                   WHERE br.session_id = ms.session_id AND br.branch_id = ms.branch_id
-               )
-             LIMIT 1",
-            params![ctx.session_id],
+            "SELECT 1 FROM branch_reservations br
+             WHERE session_id = ? AND branch_id = ? AND (
+                 EXISTS (
+                     SELECT 1 FROM message_structure ms
+                     WHERE ms.session_id = br.session_id AND ms.branch_id = br.branch_id
+                 ) OR (
+                     is_empty = 1 AND clear_generation = COALESCE((
+                         SELECT generation FROM session_clear_generations
+                         WHERE session_id = br.session_id
+                     ), 0)
+                 )
+             )",
+            params![ctx.session_id, branch_id],
             |r| r.get(0),
         )
         .optional()
         .map_err(sql_err)?;
-    if missing.is_some() {
-        conn.execute(
-            "INSERT OR IGNORE INTO branch_reservations (session_id, branch_id)
-             SELECT DISTINCT session_id, branch_id FROM message_structure WHERE session_id = ?",
-            params![ctx.session_id],
-        )
-        .map_err(sql_err)?;
-    }
-    Ok(())
+    Ok(found.is_some())
 }
 
 /// Create the durable clear-generation table and seed this session's row.
@@ -278,8 +388,10 @@ fn reserve_branch_id(
     let claim = |branch_id: &str| -> Result<bool> {
         let inserted = tx
             .execute(
-                "INSERT OR IGNORE INTO branch_reservations (session_id, branch_id) VALUES (?, ?)",
-                params![ctx.session_id, branch_id],
+                "INSERT OR IGNORE INTO branch_reservations
+                    (session_id, branch_id, active_since, clear_generation, is_empty)
+                 VALUES (?, ?, CURRENT_TIMESTAMP, ?, 1)",
+                params![ctx.session_id, branch_id, ctx.generation()],
             )
             .map_err(sql_err)?;
         Ok(inserted == 1)
@@ -569,6 +681,67 @@ fn preflight_structure_claim(
     check_structure_owners(&conn, sessions_table, messages_table)
 }
 
+/// Where a new branch forks off its source branch.
+enum BranchPoint {
+    /// Before this branch-local turn.
+    Turn(i64),
+    /// Before the first turn whose user message contains this text.
+    Content(String),
+}
+
+/// True when the turn's user message contains `search`. SQLite's LIKE folds ASCII case only,
+/// so this does too: `é` does not match `É`.
+fn turn_contains(turn: &ConversationTurn, search: &str) -> bool {
+    turn.full_content
+        .to_ascii_lowercase()
+        .contains(&search.to_ascii_lowercase())
+}
+
+/// The user turns of `branch`, in order.
+fn conversation_turns_on(
+    conn: &Connection,
+    ctx: &Ctx,
+    branch: &str,
+) -> Result<Vec<ConversationTurn>> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT s.branch_turn_number, m.message_data, s.created_at
+             FROM message_structure s
+             JOIN {m} m ON m.id = s.message_id
+             WHERE s.session_id = ? AND s.branch_id = ? AND s.message_type = 'user'
+             ORDER BY s.branch_turn_number",
+            m = ctx.messages_table
+        ))
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params![ctx.session_id, branch], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(sql_err)?;
+    let turns = rows
+        .filter_map(std::result::Result::ok)
+        .map(|(turn, data, timestamp)| {
+            let full_content = serde_json::from_str::<Value>(&data)
+                .ok()
+                .map(InputItem)
+                .and_then(|i| i.text_content())
+                .unwrap_or_default();
+            ConversationTurn {
+                turn,
+                content: content_preview(&full_content, 100),
+                full_content,
+                timestamp,
+                can_branch: true,
+            }
+        })
+        .collect();
+    Ok(turns)
+}
+
 /// The message type recorded for an item in `message_structure`.
 fn classify_message_type(item: &InputItem) -> String {
     match item.role() {
@@ -826,6 +999,7 @@ impl AdvancedSqliteSession {
     fn init_structure_tables_on(conn: &Connection, ctx: &Ctx, create_tables: bool) -> Result<()> {
         if !create_tables {
             claim_structure_tables(conn, ctx)?;
+            init_branch_reservations(conn, ctx)?;
             refresh_branch_after_external_clear(conn, ctx, false)?;
             return Ok(());
         }
@@ -867,6 +1041,11 @@ impl AdvancedSqliteSession {
                 ON message_structure(session_id, branch_id, user_turn_number);
              CREATE INDEX IF NOT EXISTS idx_structure_branch_seq
                 ON message_structure(session_id, branch_id, sequence_number);
+             CREATE INDEX IF NOT EXISTS idx_structure_branch_turn
+                ON message_structure(session_id, branch_id, branch_turn_number)
+                WHERE branch_turn_number IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_structure_message
+                ON message_structure(message_id, session_id);
              CREATE INDEX IF NOT EXISTS idx_turn_usage_session_turn
                 ON turn_usage(session_id, branch_id, user_turn_number);",
             s = ctx.sessions_table,
@@ -875,8 +1054,8 @@ impl AdvancedSqliteSession {
         .map_err(sql_err)?;
         // Validate the owner-bearing tables before anything else consumes them.
         claim_structure_tables(conn, ctx)?;
-        ensure_branch_reservations(conn, ctx)?;
         ensure_clear_generations(conn, ctx)?;
+        init_branch_reservations(conn, ctx)?;
         refresh_branch_after_external_clear(conn, ctx, false)
     }
 
@@ -917,7 +1096,7 @@ impl AdvancedSqliteSession {
                         let mut stmt = conn
                             .prepare(&format!(
                                 "SELECT m.message_data FROM {m} m
-                                 JOIN message_structure s ON m.id = s.message_id
+                                 JOIN message_structure s ON m.id = s.message_id AND m.session_id = s.session_id
                                  WHERE m.session_id = ? AND s.branch_id = ?
                                  ORDER BY s.sequence_number DESC LIMIT ?",
                                 m = ctx.messages_table
@@ -932,7 +1111,7 @@ impl AdvancedSqliteSession {
                         fetched.reverse();
                         let valid: Vec<String> = fetched
                             .into_iter()
-                            .filter(|r| serde_json::from_str::<Value>(r).is_ok())
+                            .filter(|r| super::decode_stored_item(r).is_some())
                             .collect();
                         if valid.len() >= n {
                             break valid[valid.len() - n..].to_vec();
@@ -947,7 +1126,7 @@ impl AdvancedSqliteSession {
                     let mut stmt = conn
                         .prepare(&format!(
                             "SELECT m.message_data FROM {m} m
-                             JOIN message_structure s ON m.id = s.message_id
+                             JOIN message_structure s ON m.id = s.message_id AND m.session_id = s.session_id
                              WHERE m.session_id = ? AND s.branch_id = ?
                              ORDER BY s.sequence_number ASC",
                             m = ctx.messages_table
@@ -961,7 +1140,7 @@ impl AdvancedSqliteSession {
             };
             Ok(rows
                 .into_iter()
-                .filter_map(|r| serde_json::from_str(&r).ok().map(InputItem))
+                .filter_map(|r| super::decode_stored_item(&r))
                 .collect())
         })
         .await
@@ -979,14 +1158,7 @@ impl AdvancedSqliteSession {
         self.blocking(move |conn, ctx| {
             refresh_branch_after_external_clear(conn, ctx, true)?;
             let generation = ctx.generation();
-            let count: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM message_structure WHERE session_id = ? AND branch_id = ?",
-                    params![ctx.session_id, target],
-                    |r| r.get(0),
-                )
-                .map_err(sql_err)?;
-            if count == 0 && target != MAIN_BRANCH {
+            if target != MAIN_BRANCH && !branch_is_active(conn, ctx, &target)? {
                 return Err(AgentsError::user(format!(
                     "Branch '{target}' does not exist in this session"
                 )));
@@ -1003,11 +1175,24 @@ impl AdvancedSqliteSession {
             let current = resolve_read_branch(conn, ctx, None)?;
             let mut stmt = conn
                 .prepare(
-                    "SELECT branch_id, COUNT(*),
-                            COUNT(CASE WHEN message_type = 'user' THEN 1 END),
-                            MIN(created_at)
-                     FROM message_structure WHERE session_id = ?
-                     GROUP BY branch_id ORDER BY MIN(created_at)",
+                    // A branch is listed while it has history or is empty in the current clear
+                    // generation; its creation time is the reservation's.
+                    "SELECT br.branch_id, COUNT(ms.id),
+                            COUNT(CASE WHEN ms.message_type = 'user' THEN 1 END),
+                            br.active_since AS created_at
+                     FROM branch_reservations br
+                     LEFT JOIN message_structure ms
+                        ON ms.session_id = br.session_id AND ms.branch_id = br.branch_id
+                     WHERE br.session_id = ? AND (
+                        ms.id IS NOT NULL OR (
+                            br.is_empty = 1 AND br.clear_generation = COALESCE((
+                                SELECT generation FROM session_clear_generations
+                                WHERE session_id = br.session_id
+                            ), 0)
+                        )
+                     )
+                     GROUP BY br.branch_id
+                     ORDER BY created_at",
                 )
                 .map_err(sql_err)?;
             let rows = stmt
@@ -1040,11 +1225,30 @@ impl AdvancedSqliteSession {
         turn_number: i64,
         branch_name: Option<&str>,
     ) -> Result<String> {
+        self.create_branch(BranchPoint::Turn(turn_number), branch_name)
+            .await
+    }
+
+    /// Fork the conversation before the first turn whose user message contains `search`.
+    ///
+    /// The turn is matched on the branch that is current when the copy runs, in the same
+    /// transaction, so a switch or a replaced turn in between cannot copy history that does not
+    /// hold the match. A search that matches nothing leaves `branch_name` unreserved.
+    pub async fn create_branch_from_content(
+        &self,
+        search: &str,
+        branch_name: Option<&str>,
+    ) -> Result<String> {
+        self.create_branch(BranchPoint::Content(search.to_string()), branch_name)
+            .await
+    }
+
+    async fn create_branch(&self, point: BranchPoint, branch_name: Option<&str>) -> Result<String> {
         if branch_name.is_some_and(|name| name.trim().is_empty()) {
             return Err(AgentsError::user("Branch name cannot be empty"));
         }
         let requested = branch_name.map(str::to_string);
-        let (branch_id, source, turn_content) = self
+        let (branch_id, source, turn_content, turn_number) = self
             .blocking(move |conn, ctx| {
                 // Take SQLite's write reservation before claiming the branch id, so a session
                 // in another process cannot pass the same check concurrently.
@@ -1053,10 +1257,19 @@ impl AdvancedSqliteSession {
                     rusqlite::TransactionBehavior::Immediate,
                 )
                 .map_err(sql_err)?;
-                ensure_branch_reservations(&tx, ctx)?;
                 refresh_branch_after_external_clear(&tx, ctx, true)?;
                 let source = ctx.branch_id();
                 let generation = ctx.generation();
+                let turn_number = match &point {
+                    BranchPoint::Turn(turn) => *turn,
+                    BranchPoint::Content(search) => conversation_turns_on(&tx, ctx, &source)?
+                        .into_iter()
+                        .find(|turn| turn_contains(turn, search))
+                        .map(|turn| turn.turn)
+                        .ok_or_else(|| {
+                            AgentsError::user(format!("No user turns found containing '{search}'"))
+                        })?,
+                };
                 let has_user_message: i64 = tx
                     .query_row(
                         "SELECT COUNT(*) FROM message_structure
@@ -1113,7 +1326,7 @@ impl AdvancedSqliteSession {
                 .map_err(sql_err)?;
                 tx.commit().map_err(sql_err)?;
                 commit_branch_pointer(conn, ctx, branch_id.clone(), generation)?;
-                Ok((branch_id, source, turn_content))
+                Ok((branch_id, source, turn_content, turn_number))
             })
             .await?;
         if crate::debug::dont_log_model_data() {
@@ -1128,22 +1341,6 @@ impl AdvancedSqliteSession {
             );
         }
         Ok(branch_id)
-    }
-
-    /// Fork the conversation before the first turn whose user message contains `search`.
-    pub async fn create_branch_from_content(
-        &self,
-        search: &str,
-        branch_name: Option<&str>,
-    ) -> Result<String> {
-        if branch_name.is_some_and(|name| name.trim().is_empty()) {
-            return Err(AgentsError::user("Branch name cannot be empty"));
-        }
-        let turns = self.find_turns_by_content(search, None).await?;
-        let turn = turns.first().ok_or_else(|| {
-            AgentsError::user(format!("No user turns found containing '{search}'"))
-        })?;
-        self.create_branch_from_turn(turn.turn, branch_name).await
     }
 
     /// Delete a branch and the messages only it referenced.
@@ -1170,21 +1367,17 @@ impl AdvancedSqliteSession {
         let _turn = self.turn_gate.lock().await;
         self.blocking(move |conn, ctx| {
             let tx = write_transaction(conn)?;
-            // Back-fill the reservations before the branch's rows, their only durable evidence
-            // in a database written before reservations existed, are deleted.
-            ensure_branch_reservations(&tx, ctx)?;
-            let known: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM message_structure WHERE session_id = ? AND branch_id = ?",
-                    params![ctx.session_id, target],
-                    |r| r.get(0),
-                )
-                .map_err(sql_err)?;
-            if known == 0 {
+            if !branch_is_active(&tx, ctx, &target)? {
                 return Err(AgentsError::user(format!(
                     "Branch '{target}' does not exist"
                 )));
             }
+            // The id stays reserved, but the branch is gone even if it was empty.
+            tx.execute(
+                "UPDATE branch_reservations SET is_empty = 0 WHERE session_id = ? AND branch_id = ?",
+                params![ctx.session_id, target],
+            )
+            .map_err(sql_err)?;
             tx.execute(
                 "DELETE FROM message_structure WHERE session_id = ? AND branch_id = ?",
                 params![ctx.session_id, target],
@@ -1222,42 +1415,7 @@ impl AdvancedSqliteSession {
         let branch = branch_id.map(str::to_string);
         self.blocking(move |conn, ctx| {
             let branch = resolve_read_branch(conn, ctx, branch)?;
-            let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT s.branch_turn_number, m.message_data, s.created_at
-                     FROM message_structure s
-                     JOIN {m} m ON m.id = s.message_id
-                     WHERE s.session_id = ? AND s.branch_id = ? AND s.message_type = 'user'
-                     ORDER BY s.branch_turn_number",
-                    m = ctx.messages_table
-                ))
-                .map_err(sql_err)?;
-            let rows = stmt
-                .query_map(params![ctx.session_id, branch], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                    ))
-                })
-                .map_err(sql_err)?;
-            Ok(rows
-                .filter_map(std::result::Result::ok)
-                .map(|(turn, data, timestamp)| {
-                    let full_content = serde_json::from_str::<Value>(&data)
-                        .ok()
-                        .map(InputItem)
-                        .and_then(|i| i.text_content())
-                        .unwrap_or_default();
-                    ConversationTurn {
-                        turn,
-                        content: content_preview(&full_content, 100),
-                        full_content,
-                        timestamp,
-                        can_branch: true,
-                    }
-                })
-                .collect())
+            conversation_turns_on(conn, ctx, &branch)
         })
         .await
     }
@@ -1342,12 +1500,10 @@ impl AdvancedSqliteSession {
         search: &str,
         branch_id: Option<&str>,
     ) -> Result<Vec<ConversationTurn>> {
-        // SQLite's LIKE folds ASCII case only, so `é` does not match `É`.
-        let needle = search.to_ascii_lowercase();
         let turns = self.get_conversation_turns(branch_id).await?;
         Ok(turns
             .into_iter()
-            .filter(|t| t.full_content.to_ascii_lowercase().contains(&needle))
+            .filter(|turn| turn_contains(turn, search))
             .collect())
     }
 
@@ -1465,7 +1621,7 @@ impl AdvancedSqliteSession {
                     usage.input_tokens as i64,
                     usage.output_tokens as i64,
                     usage.total_tokens as i64,
-                    serde_json::to_string(&usage.input_tokens_details)?,
+                    usage.input_tokens_details.to_python_json().to_string(),
                     serde_json::to_string(&usage.output_tokens_details)?,
                 ],
             )
@@ -1587,10 +1743,15 @@ impl AdvancedSqliteSession {
                 |r| r.get(0),
             )
             .map_err(sql_err)?;
+        // Separate maxima, so SQLite can seek to the end of each turn index.
         let (mut turn, mut branch_turn): (i64, i64) = tx
             .query_row(
-                "SELECT COALESCE(MAX(user_turn_number), 0), COALESCE(MAX(branch_turn_number), 0)
-                 FROM message_structure WHERE session_id = ? AND branch_id = ?",
+                "SELECT
+                    (SELECT COALESCE(MAX(user_turn_number), 0) FROM message_structure
+                     WHERE session_id = ?1 AND branch_id = ?2),
+                    (SELECT COALESCE(MAX(branch_turn_number), 0) FROM message_structure
+                     WHERE session_id = ?1 AND branch_id = ?2
+                       AND branch_turn_number IS NOT NULL)",
                 params![ctx.session_id, branch],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -1674,6 +1835,12 @@ impl Session for AdvancedSqliteSession {
             } else {
                 ctx.branch_id()
             };
+            // A branch deleted since it was selected is not silently recreated.
+            if branch != MAIN_BRANCH && !branch_is_active(conn, ctx, &branch)? {
+                return Err(AgentsError::user(format!(
+                    "Branch '{branch}' does not exist"
+                )));
+            }
             Self::insert_with_structure(conn, ctx, &items, &branch)
         })
         .await
@@ -1699,9 +1866,6 @@ impl Session for AdvancedSqliteSession {
                 ctx.branch_id()
             };
             let tx = write_transaction(conn)?;
-            // Back-fill the reservations before deleting the rows that are their only durable
-            // evidence in a database written before reservations existed.
-            ensure_branch_reservations(&tx, ctx)?;
             let row: Option<(i64, i64, i64, String)> = tx
                 .query_row(
                     &format!(
@@ -1756,6 +1920,17 @@ impl Session for AdvancedSqliteSession {
                 )
                 .map_err(sql_err)?;
             }
+            // Only a pop that emptied the branch makes it an empty branch; it stays available
+            // until it is deleted or the session is cleared.
+            tx.execute(
+                "UPDATE branch_reservations SET is_empty = 1
+                 WHERE session_id = ?1 AND branch_id = ?2 AND clear_generation = ?3
+                   AND NOT EXISTS (
+                       SELECT 1 FROM message_structure WHERE session_id = ?1 AND branch_id = ?2
+                   )",
+                params![ctx.session_id, branch, ctx.generation()],
+            )
+            .map_err(sql_err)?;
             tx.commit().map_err(sql_err)?;
             Ok(serde_json::from_str(&data).ok().map(InputItem))
         })
@@ -1859,9 +2034,12 @@ impl Session for AdvancedSqliteSession {
     async fn clear_session(&self) -> Result<()> {
         self.blocking(move |conn, ctx| {
             let tx = write_transaction(conn)?;
-            // Back-fill the reservations before deleting their only durable evidence, so the
-            // branch ids this session used stay reserved after the clear.
-            ensure_branch_reservations(&tx, ctx)?;
+            // Every branch id stays reserved; none of them stays available as an empty branch.
+            tx.execute(
+                "UPDATE branch_reservations SET is_empty = 0 WHERE session_id = ?",
+                params![ctx.session_id],
+            )
+            .map_err(sql_err)?;
             ensure_clear_generations(&tx, ctx)?;
             for sql in [
                 "DELETE FROM message_structure WHERE session_id = ?".to_string(),

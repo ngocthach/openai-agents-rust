@@ -17,8 +17,8 @@ pub mod trace;
 use std::sync::RwLock;
 
 pub use interface::{
-    FunctionToolSpec, Model, ModelProvider, ModelRequest, ModelTracing, ResponseEventStream,
-    ToolSpec,
+    FunctionToolSpec, Model, ModelProvider, ModelRequest, ModelTracing, RequestSettingsContext,
+    ResponseEventStream, ToolSpec,
 };
 pub use multi_provider::{MultiProvider, MultiProviderMap};
 pub use openai_chatcompletions::OpenAIChatCompletionsModel;

@@ -221,3 +221,67 @@ fn a_cleanup_that_cannot_remove_the_schema_file_does_not_fail_the_caller() {
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).ok();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Never reads the prompt. A background descendant keeps the CLI's pipes open and, once the
+/// test creates the go file, records whether its stderr still has a reader.
+const INHERITING_SCRIPT: &str = r#"#!/bin/sh
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+echo $$ > "$FAKE_PID_FILE"
+(
+  tries=0
+  while [ ! -e "$FAKE_GO" ] && [ "$tries" -lt 200 ]; do
+    sleep 0.05
+    tries=$((tries + 1))
+  done
+  trap '' PIPE
+  if /bin/echo x >&2; then seen=read; else seen=closed; fi
+  echo "$seen" > "$FAKE_MARK"
+) &
+exec sleep 60
+"#;
+
+/// `test_cancel_during_prompt_write_with_inherited_pipes`: a turn dropped while its prompt is
+/// still being written stops the CLI and stops reading its stderr, even though a descendant
+/// still holds the pipe.
+#[tokio::test]
+async fn cancelling_during_the_prompt_write_releases_the_pipes() {
+    let fixture = Fixture::new(&[]);
+    std::fs::write(fixture.dir.path().join("codex.sh"), INHERITING_SCRIPT).unwrap();
+    let mark = fixture.dir.path().join("mark");
+    let mut env = fixture.env.clone();
+    env.insert("FAKE_MARK".into(), mark.to_string_lossy().into_owned());
+    let go = fixture.dir.path().join("go");
+    env.insert("FAKE_GO".into(), go.to_string_lossy().into_owned());
+    let exec = CodexExec::new(Some(fixture.script()), Some(env));
+    let turn = tokio::spawn(async move {
+        exec.run(CodexExecArgs {
+            input: "x".repeat(4 * 1024 * 1024),
+            ..Default::default()
+        })
+        .await
+        .map(|_| ())
+    });
+    let pid = recorded_pid(&fixture.pid_file()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !turn.is_finished(),
+        "the prompt write should still be pending"
+    );
+
+    turn.abort();
+    assert!(turn.await.unwrap_err().is_cancelled());
+    assert_ends(pid, "cancelling the prompt write").await;
+    std::fs::write(&go, "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let seen = loop {
+        if let Ok(text) = std::fs::read_to_string(&mark)
+            && !text.trim().is_empty()
+        {
+            break text;
+        }
+        assert!(Instant::now() < deadline, "the descendant never reported");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(seen.trim(), "closed", "stderr was still being read");
+}

@@ -99,7 +99,7 @@ pub use models::{
 pub use prompts::{Prompt, PromptVariable};
 pub use result::{
     AgentToolInvocation, CancelMode, RunResult, RunResultStreaming, StreamCompletion,
-    StreamCompletionHook, ToInputListMode,
+    StreamCompletionHook, StreamFailureStage, ToInputListMode,
 };
 pub use run::{
     AgentRunner, DEFAULT_MAX_TURNS, DefaultAgentRunner, IntoAgentArc, RunOptions, Runner,
@@ -129,8 +129,9 @@ pub use tool_guardrails::{
     ToolOutputGuardrailResult,
 };
 pub use tracing::{
-    add_trace_processor, custom_span, flush_traces, flush_traces_async, set_trace_processors,
-    set_tracing_disabled, set_tracing_export_api_key, trace,
+    add_trace_processor, custom_span, flush_traces, flush_traces_async, get_trace_processors,
+    remove_trace_processor, set_trace_processors, set_tracing_disabled, set_tracing_export_api_key,
+    trace,
 };
 pub use usage::{RequestUsage, Usage};
 pub use util::{transform_string_function_style, transform_string_function_style_with};

@@ -1,6 +1,6 @@
 //! Port of `test_debug.py`: the model-data and tool-data redaction flags default to "redact" and
 //! follow `OPENAI_AGENTS_DONT_LOG_MODEL_DATA` / `OPENAI_AGENTS_DONT_LOG_TOOL_DATA`
-//! (`1` / `true` redact, `0` / `false` log). Python patches `os.environ` per test; Rust edits the
+//! (only `0` / `false`, in any case, log; anything else redacts). Python patches `os.environ` per test; Rust edits the
 //! process environment, so every case runs from one test in this single-test binary.
 
 use openai_agents_sdk::debug::{
@@ -52,5 +52,22 @@ fn dont_log_flags_follow_the_environment() {
             "{TOOL}={value} leaked into model data"
         );
     }
+    set_env(TOOL, None);
+
+    // `test_unknown_settings_keep_diagnostics_redacted`: only an exact `0` or `false` turns
+    // redaction off.
+    for value in ["", "yes", " 0 ", "false ", "no"] {
+        set_env(MODEL, Some(value));
+        set_env(TOOL, Some(value));
+        assert!(dont_log_model_data(), "{MODEL}={value:?}");
+        assert!(dont_log_tool_data(), "{TOOL}={value:?}");
+    }
+    for value in ["FALSE", "False"] {
+        set_env(MODEL, Some(value));
+        set_env(TOOL, Some(value));
+        assert!(!dont_log_model_data(), "{MODEL}={value:?}");
+        assert!(!dont_log_tool_data(), "{TOOL}={value:?}");
+    }
+    set_env(MODEL, None);
     set_env(TOOL, None);
 }

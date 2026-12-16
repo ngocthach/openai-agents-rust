@@ -182,8 +182,10 @@ impl DockerRunner for Daemon {
                     }
                     _ => {
                         let joined = command.join(" ");
+                        // The directory listing script, run for `root`.
                         if let Some((root, text)) = self.listing.lock().unwrap().as_ref()
-                            && joined.ends_with(&format!("ls -la -- {root}"))
+                            && joined.contains("emit_batch")
+                            && joined.ends_with(&format!(" sh {root}"))
                         {
                             return out(text);
                         }
@@ -592,10 +594,12 @@ async fn workspace_overridden_grant_does_not_invalidate_later_removal() {
         let wrapped = s.start(&configured, false).await.expect("create");
         if restore {
             let root = workspace.to_str().unwrap().to_string();
-            let text = "total 8\n\
+            // The listing script's records: a count, the child paths, then their `ls -ld` rows.
+            let text = format!(
+                "2\0{root}/cache\0{root}/build-output\0\
                  drwxr-xr-x 2 root root 4096 Jan  1 00:00 cache\n\
-                 drwxr-xr-x 2 root root 4096 Jan  1 00:00 build-output\n"
-                .to_string();
+                 drwxr-xr-x 2 root root 4096 Jan  1 00:00 build-output\n\0"
+            );
             *s.daemon.listing.lock().unwrap() = Some((root, text));
             clear_workspace_root_on_resume(wrapped.as_ref())
                 .await
@@ -605,11 +609,13 @@ async fn workspace_overridden_grant_does_not_invalidate_later_removal() {
             wrapped.rm("build-output", true).await.unwrap();
         }
         // A read-only grant inside the workspace is an ordinary entry of it, and removing it
-        // later does not look like a replaced root.
-        assert_eq!(
-            *s.record.removed.lock().unwrap(),
-            [cache.to_str().unwrap(), artifacts.to_str().unwrap()]
-        );
+        // later does not look like a replaced root. A restore removes the listed entries in
+        // name order.
+        let mut expected = [cache.to_str().unwrap(), artifacts.to_str().unwrap()];
+        if restore {
+            expected.sort_unstable();
+        }
+        assert_eq!(*s.record.removed.lock().unwrap(), expected);
         assert!(!cache.exists() && !artifacts.exists());
         assert!(workspace.is_dir() && protected.join("data.txt").is_file());
 

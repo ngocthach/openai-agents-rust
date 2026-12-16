@@ -42,6 +42,16 @@ pub use dapr_session::{
 pub use encrypted_session::EncryptedSession;
 
 /// How many items one Conversations items-create request carries; a longer append is split.
+/// Decode one stored history item. Data that does not parse and a stored JSON `null` are both
+/// skipped as corrupt, so a limit counts only items a reader can use.
+#[allow(dead_code)] // Every caller sits behind a backend feature.
+pub(crate) fn decode_stored_item(raw: &str) -> Option<InputItem> {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .filter(|value| !value.is_null())
+        .map(InputItem)
+}
+
 pub(crate) fn openai_conversations_chunk_size() -> usize {
     openai_conversations_session::MAX_ITEMS_PER_REQUEST
 }

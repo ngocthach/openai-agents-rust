@@ -116,9 +116,7 @@ impl Schema {
                         created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
                      )"
                 ),
-                format!(
-                    "CREATE INDEX IF NOT EXISTS idx_{m}_session_time ON {m} (session_id, created_at)"
-                ),
+                format!("CREATE INDEX IF NOT EXISTS idx_{m}_session_id ON {m} (session_id, id)"),
             ],
             SqlxDialect::MySql => vec![
                 format!(
@@ -134,7 +132,7 @@ impl Schema {
                         session_id VARCHAR(255) NOT NULL,
                         message_data LONGTEXT NOT NULL,
                         created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                        INDEX idx_{m}_session_time (session_id, created_at),
+                        INDEX idx_{m}_session_id (session_id, id),
                         FOREIGN KEY (session_id) REFERENCES {s} (session_id) ON DELETE CASCADE
                      )"
                 ),
@@ -194,7 +192,7 @@ impl Schema {
 
     fn select_all(&self) -> String {
         format!(
-            "SELECT message_data FROM {} WHERE session_id = {} ORDER BY created_at ASC, id ASC",
+            "SELECT message_data FROM {} WHERE session_id = {} ORDER BY id ASC",
             self.messages_table,
             self.dialect.placeholder(1)
         )
@@ -203,7 +201,7 @@ impl Schema {
     fn select_latest(&self) -> String {
         format!(
             "SELECT message_data FROM {} WHERE session_id = {} \
-             ORDER BY created_at DESC, id DESC LIMIT {}",
+             ORDER BY id DESC LIMIT {}",
             self.messages_table,
             self.dialect.placeholder(1),
             self.dialect.placeholder(2)
@@ -214,7 +212,7 @@ impl Schema {
     fn select_window(&self) -> String {
         format!(
             "SELECT id, message_data FROM {} WHERE session_id = {} \
-             ORDER BY created_at DESC, id DESC LIMIT {}",
+             ORDER BY id DESC LIMIT {}",
             self.messages_table,
             self.dialect.placeholder(1),
             self.dialect.placeholder(2)
@@ -225,7 +223,7 @@ impl Schema {
     fn select_window_ids(&self) -> String {
         format!(
             "SELECT id FROM {} WHERE session_id = {} \
-             ORDER BY created_at DESC, id DESC LIMIT {}",
+             ORDER BY id DESC LIMIT {}",
             self.messages_table,
             self.dialect.placeholder(1),
             self.dialect.placeholder(2)
@@ -235,7 +233,7 @@ impl Schema {
     fn select_tail(&self) -> String {
         format!(
             "SELECT id, message_data FROM {} WHERE session_id = {} \
-             ORDER BY created_at DESC, id DESC LIMIT 1",
+             ORDER BY id DESC LIMIT 1",
             self.messages_table,
             self.dialect.placeholder(1)
         )
@@ -292,7 +290,8 @@ impl Schema {
 ///
 /// The schema matches the Python `SQLAlchemySession`: an `agent_sessions` table keyed by
 /// `session_id` with `created_at`/`updated_at`, and an `agent_messages` table holding one JSON
-/// item per row with an `idx_agent_messages_session_time` index on `(session_id, created_at)`.
+/// item per row with an `idx_agent_messages_session_id` index on `(session_id, id)`. Rows are
+/// read in insertion (`id`) order, since same-second timestamps cannot order appends.
 /// Databases are therefore interchangeable with the Python backend.
 ///
 /// # SQLite
@@ -437,7 +436,7 @@ impl SqlxSession {
     /// Decode serialized rows, skipping corrupted ones.
     fn decode(raw: &[String]) -> Vec<InputItem> {
         raw.iter()
-            .filter_map(|r| serde_json::from_str(r).ok().map(InputItem))
+            .filter_map(|r| super::decode_stored_item(r))
             .collect()
     }
 }
@@ -854,7 +853,7 @@ mod tests {
         let ddl = s.create_tables();
         assert_eq!(ddl.len(), 3);
         assert!(ddl[1].contains("BIGSERIAL"));
-        assert!(ddl[2].contains("CREATE INDEX IF NOT EXISTS idx_agent_messages_session_time"));
+        assert!(ddl[2].contains("CREATE INDEX IF NOT EXISTS idx_agent_messages_session_id"));
     }
 
     #[test]
@@ -870,7 +869,7 @@ mod tests {
         assert_eq!(ddl.len(), 2);
         assert!(ddl[0].contains("VARCHAR(255) PRIMARY KEY"));
         assert!(ddl[1].contains("AUTO_INCREMENT"));
-        assert!(ddl[1].contains("INDEX idx_agent_messages_session_time (session_id, created_at)"));
+        assert!(ddl[1].contains("INDEX idx_agent_messages_session_id (session_id, id)"));
     }
 
     #[test]

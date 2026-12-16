@@ -8,7 +8,9 @@ use serde_json::{Map, Value, json};
 use super::logging::{
     get_mcp_server_log_name, resolve_mcp_tool_description_for_model, resolve_mcp_tool_title,
 };
-use super::{MCPServer, MCPTool, RequireApproval, ToolFilterContext};
+use super::{
+    MCPInvocation, MCPServer, MCPTool, MCPToolApprovalPolicy, RequireApproval, ToolFilterContext,
+};
 use crate::agent::MCPConfig;
 use crate::error::{AgentsError, Result};
 use crate::run_context::RunContext;
@@ -226,6 +228,19 @@ fn build_prefixed_tool_name_overrides(
 }
 
 /// Convert an MCP `CallToolResult` (as JSON) into a tool output.
+/// Whether a structured tool result is worth sending instead of the content blocks: any number
+/// or boolean (`0` and `false` included), or a non-empty string, array or object. Mirrors the
+/// truthiness check of Python's `MCPUtil.invoke_mcp_tool`.
+fn is_present_structured(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(_) | Value::Number(_) => true,
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+    }
+}
+
 pub fn convert_call_tool_result(result: &Value, use_structured_content: bool) -> ToolOutput {
     let is_error = result
         .get("isError")
@@ -233,10 +248,11 @@ pub fn convert_call_tool_result(result: &Value, use_structured_content: bool) ->
         .unwrap_or(false);
     if use_structured_content
         && !is_error
-        && let Some(sc) = result.get("structuredContent").filter(|v| !v.is_null())
-        && !(sc.is_object() && sc.as_object().map(Map::is_empty).unwrap_or(false))
+        && let Some(sc) = result
+            .get("structuredContent")
+            .filter(|v| is_present_structured(v))
     {
-        return ToolOutput::Text(sc.to_string());
+        return ToolOutput::Text(crate::util::escape_invisible_json(sc.to_string()));
     }
     let content = result
         .get("content")
@@ -342,9 +358,23 @@ pub async fn invoke_mcp_tool(
     meta: Option<Map<String, Value>>,
     tool_display_name: Option<&str>,
 ) -> Result<ToolOutput> {
-    invoke_mcp_tool_with_result_meta(server, tool, input_json, meta, tool_display_name)
-        .await
-        .map(|(output, _)| output)
+    invoke_mcp_tool_with_result_meta(
+        server,
+        tool,
+        input_json,
+        CallMeta::Explicit(meta),
+        tool_display_name,
+    )
+    .await
+    .map(|(output, _)| output)
+}
+
+/// The `_meta` a call starts from, and how it ranks against the server's resolver.
+pub(crate) enum CallMeta {
+    /// The caller's own metadata: it wins over the resolver.
+    Explicit(Option<Map<String, Value>>),
+    /// The tool's `_meta` from discovery: a default the resolver overrides.
+    Discovered(Option<Map<String, Value>>),
 }
 
 /// [`invoke_mcp_tool`] that also returns the call result's `_meta`, which the function tool
@@ -353,7 +383,7 @@ pub(crate) async fn invoke_mcp_tool_with_result_meta(
     server: &Arc<dyn MCPServer>,
     tool: &MCPTool,
     input_json: &str,
-    meta: Option<Map<String, Value>>,
+    meta: CallMeta,
     tool_display_name: Option<&str>,
 ) -> Result<(ToolOutput, Option<Value>)> {
     let display = tool_display_name.unwrap_or(&tool.name);
@@ -395,15 +425,39 @@ pub(crate) async fn invoke_mcp_tool_with_result_meta(
             arguments: arguments.clone(),
         })
     });
-    let merged = merge_mcp_meta(resolved, meta);
+    let discovered = matches!(meta, CallMeta::Discovered(_));
+    // The resolver overrides discovery defaults, but explicit caller metadata wins.
+    let merged = match meta {
+        CallMeta::Explicit(meta) => merge_mcp_meta(resolved, meta),
+        CallMeta::Discovered(meta) => merge_mcp_meta(meta, resolved),
+    };
 
-    let result = match merged {
-        None => server.call_tool(&tool.name, arguments).await,
-        Some(meta) => {
-            server
-                .call_tool_with_meta(&tool.name, arguments, Some(meta))
-                .await
+    let call = async {
+        match merged {
+            None => server.call_tool(&tool.name, arguments).await,
+            Some(meta) => {
+                server
+                    .call_tool_with_meta(&tool.name, arguments, Some(meta))
+                    .await
+            }
         }
+    };
+    // An agent's call carries the definition it discovered, so a renewed session can refuse a
+    // tool that changed since. A tool bound to an approval policy already set its invocation,
+    // with the approved definition's digest, and that one stands.
+    let owner = Arc::as_ptr(server) as *const () as usize;
+    let bound = crate::mcp::MCP_INVOCATION
+        .try_with(|i| i.server == owner && i.tool.name == tool.name)
+        .unwrap_or(false);
+    let result = if discovered && !bound {
+        let invocation = MCPInvocation {
+            server: owner,
+            tool: tool.clone(),
+            approval_digest: None,
+        };
+        crate::mcp::MCP_INVOCATION.scope(invocation, call).await
+    } else {
+        call.await
     };
     let result = result.map_err(|e| {
         // A call the client cancelled itself names the tool and the (credential-free) server
@@ -492,7 +546,7 @@ pub async fn to_function_tool_with_failure<C: Send + Sync + 'static>(
             let display = display.clone();
             async move {
                 // A fresh copy of the static `_meta` per call, as Python's partial passes it.
-                let static_meta = mcp_tool.meta.clone();
+                let static_meta = CallMeta::Discovered(mcp_tool.meta.clone());
                 let (output, result_meta) = invoke_mcp_tool_with_result_meta(
                     &srv,
                     &mcp_tool,
@@ -518,6 +572,7 @@ pub async fn to_function_tool_with_failure<C: Send + Sync + 'static>(
         tool.name.clone(),
         None,
     ));
+    f.mcp_source = Some((server.clone(), tool.clone()));
     f.needs_approval = match &server.config().require_approval {
         // Evaluated per call, with the run's own context.
         RequireApproval::DynamicWithContext(decide) => {
@@ -553,6 +608,64 @@ pub async fn to_function_tool_with_failure<C: Send + Sync + 'static>(
         }
     }
     f
+}
+
+/// Bind an agent's `tool_needs_approval` policy to an MCP function tool, returning the bound
+/// copy, or `None` when the policy is [`MCPToolApprovalPolicy::Never`] or the tool is not an
+/// MCP tool. The tool given is left as it is, so a tool shared between agents keeps no other
+/// agent's policy. Port of `_apply_agent_approval_policy`.
+///
+/// A call needs approval when the server's policy or the agent's asks. The bound tool calls
+/// only the definition the policy saw: its digest travels with each invocation, and the server
+/// sends the call once, and only while it still lists that definition.
+pub(crate) fn bind_agent_approval_policy<C: Send + Sync + 'static>(
+    function_tool: &FunctionTool<C>,
+    policy: &MCPToolApprovalPolicy<C>,
+) -> Result<Option<FunctionTool<C>>> {
+    if matches!(policy, MCPToolApprovalPolicy::Never) || function_tool.mcp_tool_binding.is_none() {
+        return Ok(None);
+    }
+    let Some((server, definition)) = function_tool.mcp_source.clone() else {
+        return Err(AgentsError::user(
+            "Cannot verify the prefetched MCP tool. Rediscover MCP tools.",
+        ));
+    };
+    let digest = super::tool_definition_digest(&definition);
+    let mut bound = function_tool.clone();
+    bound.needs_approval = match policy {
+        MCPToolApprovalPolicy::Never => unreachable!("returned above"),
+        MCPToolApprovalPolicy::Always => NeedsApproval::Static(true),
+        MCPToolApprovalPolicy::Callback(decide) => {
+            let existing = function_tool.needs_approval.clone();
+            let (decide, server, definition) = (decide.clone(), server.clone(), definition.clone());
+            NeedsApproval::Fallible(Arc::new(move |ctx, arguments, call_id| {
+                let (existing, decide) = (existing.clone(), decide.clone());
+                let (server, definition) = (server.clone(), definition.clone());
+                Box::pin(async move {
+                    let server_asks = match &existing {
+                        NeedsApproval::Static(asks) => *asks,
+                        NeedsApproval::Dynamic(f) => f(ctx.clone(), arguments, call_id).await,
+                        NeedsApproval::Fallible(f) => f(ctx.clone(), arguments, call_id).await?,
+                    };
+                    if server_asks {
+                        return Ok(true);
+                    }
+                    Ok(decide(ctx, server, definition).await)
+                })
+            }))
+        }
+    };
+    let invocation = MCPInvocation {
+        server: Arc::as_ptr(&server) as *const () as usize,
+        tool: definition,
+        approval_digest: Some(digest.clone()),
+    };
+    let invoke = function_tool.invoke.clone();
+    bound.invoke = Arc::new(move |ctx, input| {
+        Box::pin(crate::mcp::MCP_INVOCATION.scope(invocation.clone(), invoke(ctx, input)))
+    });
+    bound.mcp_approval_digest = Some(digest);
+    Ok(Some(bound))
 }
 
 /// List the (filtered) tools of every server and convert them to function tools.
@@ -689,6 +802,11 @@ pub async fn get_all_function_tools_for_agent<C: Send + Sync + 'static>(
             .await;
             if let Some((server_name, raw_name, _)) = function_tool.mcp_tool_binding.take() {
                 function_tool.mcp_tool_binding = Some((server_name, raw_name, Some(server_index)));
+            }
+            if let Some(bound) =
+                bind_agent_approval_policy(&function_tool, &config.tool_needs_approval)?
+            {
+                function_tool = bound;
             }
             out.push(Tool::Function(Arc::new(function_tool)));
         }

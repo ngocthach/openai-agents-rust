@@ -441,17 +441,34 @@ async fn resume_does_not_reconnect_an_identity_injected_into_a_persisted_state()
 /// is walked rather than removed, and every stale sibling goes.
 #[tokio::test]
 async fn clearing_the_workspace_on_resume_preserves_a_nested_volume_mount() {
-    let runner = FakeDocker::scripted(|argv| {
-        let joined = argv.join(" ");
-        if joined.ends_with("ls -la -- /workspace") {
-            return Some(out("total 8\n\
-                 drwxr-xr-x 3 root root 4096 Jan  1 00:00 a\n\
-                 -rw-r--r-- 1 root root    0 Jan  1 00:00 root.txt\n"));
+    // The listing script's records: a count, the exact child paths and their `ls -ld` rows.
+    let listing = |dir: &str, rows: [(&str, &str); 2]| {
+        let mut text = "2\0".to_string();
+        for (name, _) in rows {
+            text.push_str(&format!("{dir}/{name}\0"));
         }
-        if joined.ends_with("ls -la -- /workspace/a") {
-            return Some(out("total 8\n\
-                 drwxr-xr-x 2 root root 4096 Jan  1 00:00 b\n\
-                 -rw-r--r-- 1 root root    0 Jan  1 00:00 local.txt\n"));
+        for (name, mode) in rows {
+            text.push_str(&format!("{mode} 2 root root 4096 Jan  1 00:00 {name}\n"));
+        }
+        text.push('\0');
+        Some(out(&text))
+    };
+    let runner = FakeDocker::scripted(move |argv| {
+        let joined = argv.join(" ");
+        if !joined.contains("emit_batch") {
+            return None;
+        }
+        if joined.ends_with(" sh /workspace") {
+            return listing(
+                "/workspace",
+                [("a", "drwxr-xr-x"), ("root.txt", "-rw-r--r--")],
+            );
+        }
+        if joined.ends_with(" sh /workspace/a") {
+            return listing(
+                "/workspace/a",
+                [("b", "drwxr-xr-x"), ("local.txt", "-rw-r--r--")],
+            );
         }
         None
     });
@@ -470,7 +487,7 @@ async fn clearing_the_workspace_on_resume_preserves_a_nested_volume_mount() {
     let joined = runner.joined();
     let listed: Vec<&String> = joined
         .iter()
-        .filter(|call| call.contains(" ls -la "))
+        .filter(|call| call.contains("emit_batch"))
         .collect();
     assert_eq!(listed.len(), 2, "{joined:?}");
     let removed: Vec<&String> = joined

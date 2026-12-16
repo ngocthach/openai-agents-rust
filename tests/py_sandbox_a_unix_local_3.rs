@@ -369,6 +369,16 @@ impl SandboxSession for MoveHookSession {
     ) -> SandboxResult<()> {
         self.inner.write_new_file(path, contents, user).await
     }
+    async fn write_new_private_file(
+        &self,
+        path: &str,
+        contents: &[u8],
+        user: Option<&User>,
+    ) -> SandboxResult<()> {
+        self.inner
+            .write_new_private_file(path, contents, user)
+            .await
+    }
     async fn mv(&self, source: &str, destination: &str) -> SandboxResult<()> {
         self.inner.mv(source, destination).await?;
         if let Some(source_path) = &self.replace_after_mv {
@@ -403,6 +413,7 @@ async fn apply_patch_preserves_a_diverged_alias_source() {
                 path: "source.txt".to_string(),
                 diff: Some("@@\n-original\n+updated\n".to_string()),
                 move_to: Some("destination.txt".to_string()),
+                call_id: None,
             })
             .await
             .expect_err("a diverged source is not removed");
@@ -495,6 +506,7 @@ fn create_op(path: &str, diff: &str) -> ApplyPatchOperation {
         path: path.to_string(),
         diff: Some(diff.to_string()),
         move_to: None,
+        call_id: None,
     }
 }
 
@@ -579,6 +591,7 @@ async fn case_only_move_keeps_the_file_through_the_client() {
             path: "notes.txt".to_string(),
             diff: Some("@@\n alpha\n-beta\n+gamma\n".to_string()),
             move_to: Some("Notes.txt".to_string()),
+            call_id: None,
         })
         .await
         .expect("a case-only rename");
@@ -1235,4 +1248,122 @@ async fn exec_denies_launch_services() {
         .parse()
         .expect("a number");
     assert!(answer > 0, "Launch Services is denied inside the sandbox");
+}
+
+/// A started confined session over `<tempdir>/<name>`, and that workspace's path.
+#[cfg(target_os = "macos")]
+async fn confined_session(
+    dir: &Path,
+    name: &str,
+) -> (UnixLocalSandboxClient, Arc<dyn SandboxSession>, PathBuf) {
+    let workspace = dir.join(name);
+    let client = UnixLocalSandboxClient::new().with_inherit_host_environment(false);
+    let session = client
+        .create(Some(
+            Manifest::new().with_root(workspace.to_string_lossy().into_owned()),
+        ))
+        .await
+        .expect("create");
+    session.start().await.expect("start");
+    let workspace = std::fs::canonicalize(&workspace).expect("the workspace exists");
+    (client, session, workspace)
+}
+
+#[cfg(target_os = "macos")]
+fn executable_script(path: &Path, source: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::write(path, source).expect("write the script");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+/// Python: `test_unix_local_exec_preserves_absolute_command_in_shell_source`. The script of a
+/// shell command is source, not a path: `<workspace>/pwd -P` must run the script, not the
+/// `pwd` builtin it would become if it were rebased onto the workspace.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn an_absolute_command_in_shell_source_is_kept() {
+    if !Path::new("/usr/bin/sandbox-exec").exists() {
+        return;
+    }
+    for shell in [
+        ExecShell::Login,
+        ExecShell::Custom(vec!["bash".into(), "-c".into()]),
+        ExecShell::Custom(vec!["/bin/bash".into(), "-lc".into()]),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (_client, session, workspace) = confined_session(dir.path(), "workspace").await;
+        let script = workspace.join("pwd");
+        executable_script(&script, "#!/bin/sh\nprintf \"fixture:%s\\n\" \"$*\"\n");
+
+        let result = session
+            .exec(
+                ExecRequest::shell(format!("{} -P", script.display()))
+                    .with_shell(shell.clone())
+                    .with_timeout(Some(Duration::from_secs(5))),
+            )
+            .await
+            .expect("exec");
+
+        assert_eq!(result.exit_code, 0, "{shell:?}: {}", result.stderr_text());
+        assert_eq!(result.stdout_text(), "fixture:-P\n", "{shell:?}");
+        session.shutdown().await.expect("shutdown");
+    }
+}
+
+/// Python: `test_unix_local_exec_rebases_path_argument_after_non_shell_c` and
+/// `test_unix_local_exec_preserves_shell_positional_arguments_with_quoted_root`: arguments after
+/// the shell source, and the arguments of a command that is not a shell, are still rebased onto
+/// the workspace.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn path_arguments_outside_shell_source_are_still_rebased() {
+    if !Path::new("/usr/bin/sandbox-exec").exists() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (_client, session, workspace) = confined_session(dir.path(), "workspace's files").await;
+    let script = workspace.join("run.sh");
+    executable_script(
+        &script,
+        "#!/bin/sh\nprintf \"fixture:%s|%s|%s\\n\" \"$1\" \"$2\" \"$3\"\ncat \"$2\"\n",
+    );
+    let note = workspace.join("note.txt");
+    std::fs::write(&note, "fixture-data\n").unwrap();
+    let note = note.to_string_lossy().into_owned();
+    let quoted_script = openai_agents_sdk::sandbox::session::shell_quote(&script.to_string_lossy());
+
+    let counted = session
+        .exec(
+            ExecRequest::argv(["wc", "-c", note.as_str()])
+                .with_shell(ExecShell::None)
+                .with_timeout(Some(Duration::from_secs(5))),
+        )
+        .await
+        .expect("wc");
+    let positional = session
+        .exec(
+            ExecRequest::argv([
+                "sh",
+                "-c",
+                format!("{quoted_script} \"$0\" \"$1\" \"$2\"").as_str(),
+                "fixture-shell",
+                note.as_str(),
+                "literal's value",
+            ])
+            .with_shell(ExecShell::None)
+            .with_timeout(Some(Duration::from_secs(5))),
+        )
+        .await
+        .expect("sh -c");
+
+    assert_eq!(
+        counted.stdout_text().split_whitespace().collect::<Vec<_>>(),
+        ["13", "note.txt"]
+    );
+    assert_eq!(positional.exit_code, 0, "{}", positional.stderr_text());
+    assert_eq!(
+        positional.stdout_text(),
+        "fixture:fixture-shell|note.txt|literal's value\nfixture-data\n"
+    );
+    session.shutdown().await.expect("shutdown");
 }

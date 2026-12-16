@@ -37,6 +37,7 @@ pub mod models;
 pub mod pipeline;
 pub mod pipeline_config;
 pub mod result;
+mod synthesis_gate;
 pub mod testing;
 pub mod utils;
 pub mod workflow;

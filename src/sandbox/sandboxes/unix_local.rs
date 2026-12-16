@@ -35,6 +35,42 @@ use crate::sandbox::state::{
 use crate::sandbox::types::{ExecResult, SandboxArchiveLimits};
 use crate::sandbox::workspace_paths::SandboxPathGrant;
 
+/// The process group of one `exec`, stopped when the call is cancelled before its leader has
+/// been reaped. Once the leader is reaped its process id can be reused, so a cancellation then
+/// leaves the group alone; a timeout stops it regardless (see the timeout branch of `exec`).
+struct ExecGroup {
+    pgid: Option<rustix::process::Pid>,
+    reaped: AtomicBool,
+}
+
+impl ExecGroup {
+    fn new(pid: Option<u32>) -> Self {
+        ExecGroup {
+            pgid: pid.and_then(|pid| rustix::process::Pid::from_raw(pid as i32)),
+            reaped: AtomicBool::new(false),
+        }
+    }
+
+    fn mark_reaped(&self) {
+        self.reaped.store(true, Ordering::SeqCst);
+    }
+
+    /// Send `SIGKILL` to the whole group. A group that is already gone is not an error.
+    fn kill(&self) {
+        if let Some(pgid) = self.pgid {
+            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+impl Drop for ExecGroup {
+    fn drop(&mut self) {
+        if !self.reaped.load(Ordering::SeqCst) {
+            self.kill();
+        }
+    }
+}
+
 /// Prefix of the temporary workspace directories created for Unix-local sessions.
 const WORKSPACE_PREFIX: &str = "openai-agents-sandbox-";
 
@@ -294,12 +330,17 @@ async fn create_temp_workspace() -> SandboxResult<PathBuf> {
             Ok(()) => {
                 // macOS resolves `/var` to `/private/var`; canonicalize once so every later
                 // prefix check compares real paths.
-                return tokio::fs::canonicalize(&candidate).await.map_err(|e| {
-                    SandboxError::new(
-                        ErrorCode::WorkspaceStartError,
-                        format!("Failed to resolve workspace `{}`: {e}", candidate.display()),
-                    )
-                });
+                return match tokio::fs::canonicalize(&candidate).await {
+                    Ok(resolved) => Ok(resolved),
+                    Err(e) => {
+                        // Nothing has used the new directory yet, so it is still empty.
+                        let _ = tokio::fs::remove_dir(&candidate).await;
+                        Err(SandboxError::new(
+                            ErrorCode::WorkspaceStartError,
+                            format!("Failed to resolve workspace `{}`: {e}", candidate.display()),
+                        ))
+                    }
+                };
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
@@ -373,6 +414,93 @@ pub struct UnixLocalSandboxSession {
 }
 
 impl UnixLocalSandboxSession {
+    /// Create `path` exclusively, failing with `already exists` for a name that exists by then.
+    /// With `owner_only`, the file is created with mode `0600`, so it is private from the
+    /// moment it exists.
+    async fn create_new_file(
+        &self,
+        path: &str,
+        contents: &[u8],
+        user: Option<&crate::sandbox::types::User>,
+        owner_only: bool,
+    ) -> SandboxResult<()> {
+        if let Some(user) = user {
+            // A run-as user goes through `exec`: the contents are staged and then hard-linked
+            // into place, which fails for any name that exists by then.
+            if self.read_file_as(path, Some(user)).await.is_ok() {
+                return Err(SandboxError::new(
+                    ErrorCode::ApplyPatchInvalidPath,
+                    format!("`{path}` already exists"),
+                ));
+            }
+            let target = self.normalize_path_for_write(path)?;
+            let parent = target.rsplit_once('/').map_or("/", |(parent, _)| parent);
+            self.mkdir_as(parent, true, Some(user)).await?;
+            let host = self.host_path_for(path, true).await?;
+            self.run_after_validate(&host);
+            return crate::sandbox::session::write_file_as_user(
+                self, path, contents, user, true, owner_only,
+            )
+            .await;
+        }
+        use tokio::io::AsyncWriteExt as _;
+        let host = self.host_path_for(path, true).await?;
+        if let Some(parent) = host.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                SandboxError::new(
+                    ErrorCode::WorkspaceWriteTypeError,
+                    format!("Failed to create `{}`: {e}", parent.display()),
+                )
+            })?;
+        }
+        self.run_after_validate(&host);
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        if owner_only {
+            options.mode(0o600);
+        }
+        let mut file = options.open(&host).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                SandboxError::new(
+                    ErrorCode::ApplyPatchInvalidPath,
+                    format!("`{path}` already exists"),
+                )
+            } else {
+                SandboxError::new(
+                    ErrorCode::WorkspaceWriteTypeError,
+                    format!("Failed to write `{path}`: {e}"),
+                )
+            }
+        })?;
+        let failed = |e: std::io::Error| {
+            SandboxError::new(
+                ErrorCode::WorkspaceWriteTypeError,
+                format!("Failed to write `{path}`: {e}"),
+            )
+        };
+        let handle = file.metadata().await.map_err(failed)?;
+        if let Err(error) = self.verify_opened(&handle, &host, path, true).await {
+            // This call created the file, so a creation that landed outside is undone.
+            self.discard_created(&handle, &host).await;
+            return Err(error);
+        }
+        // From here the name is claimed. A failure leaves whatever was written and the file is
+        // never deleted: another process may already own it, and retrying without looking is
+        // unsafe, which the error says.
+        let incomplete = |_: std::io::Error| {
+            SandboxError::new(
+                ErrorCode::WorkspaceArchiveWriteError,
+                INCOMPLETE_CREATE_MESSAGE,
+            )
+            .with_context("path", host.to_string_lossy())
+            .with_retryable(false)
+        };
+        file.write_all(contents).await.map_err(incomplete)?;
+        // `tokio::fs::File` hands its writes to a blocking thread, and dropping it does not wait
+        // for them. Without a flush a caller that reads the file straight back can see it empty.
+        file.flush().await.map_err(incomplete)
+    }
+
     /// The real directory and write policy of every extra path grant in force.
     fn pinned_grants(&self) -> Vec<(PathBuf, bool)> {
         self.pinned_grants
@@ -1700,16 +1828,26 @@ fn rm_failure(path: &str, error: &std::io::Error) -> SandboxError {
 
 /// Rewrite absolute arguments under the workspace root to be relative to it.
 ///
-/// Mirrors Python's `_workspace_relative_command_parts`. The program itself is left alone.
+/// Mirrors Python's `_workspace_relative_command_parts`. The program itself is left alone, and
+/// so is the script of `sh -c`/`bash -lc` and the like: it is shell source, not a path, and
+/// `/workspace/pwd -P` rewritten to `pwd -P` would run the builtin instead of the script.
 fn workspace_relative_command_parts(command: Vec<String>, workspace_root: &Path) -> Vec<String> {
-    let mut parts = command.into_iter();
-    let Some(program) = parts.next() else {
+    let has_shell_source = command.len() >= 3
+        && matches!(
+            Path::new(&command[0])
+                .file_name()
+                .and_then(|name| name.to_str()),
+            Some("sh" | "bash")
+        )
+        && matches!(command[1].as_str(), "-c" | "-lc");
+    let mut parts = command.into_iter().enumerate();
+    let Some((_, program)) = parts.next() else {
         return Vec::new();
     };
     let mut rewritten = vec![program];
-    for part in parts {
+    for (index, part) in parts {
         let path = Path::new(&part);
-        if !path.is_absolute() {
+        if !path.is_absolute() || (has_shell_source && index == 2) {
             rewritten.push(part);
             continue;
         }
@@ -1948,6 +2086,19 @@ impl SandboxSession for UnixLocalSandboxSession {
         &self.id
     }
 
+    /// Run the packaged fingerprint script inline: the host has no private install directory,
+    /// and a copy under the shared helper path could have been planted by another local user.
+    async fn workspace_fingerprint_helper_command(&self) -> SandboxResult<Vec<String>> {
+        Ok(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            crate::sandbox::runtime_helpers::WORKSPACE_FINGERPRINT_HELPER
+                .content
+                .to_string(),
+            "compute_workspace_fingerprint".to_string(),
+        ])
+    }
+
     fn manifest(&self) -> &Manifest {
         &self.manifest
     }
@@ -2174,6 +2325,11 @@ impl SandboxSession for UnixLocalSandboxSession {
             .args(args)
             .current_dir(&process_cwd)
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            // The command leads its own process group, so a timeout or a cancelled call stops
+            // everything it started rather than only the leader.
+            .process_group(0)
             .kill_on_drop(true);
         if !self.inherit_host_environment {
             command.env_clear();
@@ -2187,29 +2343,55 @@ impl SandboxSession for UnixLocalSandboxSession {
         for (key, value) in &request.env {
             command.env(key, value);
         }
-        let run = command.output();
-        let output = match request.timeout {
+        let transport = |e: std::io::Error| {
+            SandboxError::new(
+                ErrorCode::ExecTransportError,
+                format!("Failed to run `{}`: {e}", argv.join(" ")),
+            )
+        };
+        let mut child = command.spawn().map_err(transport)?;
+        // Declared before the run below, so a cancelled call drops the run (and its pipe
+        // readers) first, then stops the group.
+        let group = ExecGroup::new(child.id());
+        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+        async fn read<R: tokio::io::AsyncRead + Unpin>(
+            pipe: Option<R>,
+        ) -> std::io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut bytes).await?;
+            }
+            Ok(bytes)
+        }
+        let run = async {
+            let wait = async {
+                let status = child.wait().await;
+                group.mark_reaped();
+                status
+            };
+            let (out, err, status) = tokio::join!(read(stdout), read(stderr), wait);
+            Ok::<_, std::io::Error>((out?, err?, status?))
+        };
+        let (stdout, stderr, status) = match request.timeout {
             None => run.await,
             Some(timeout) => match tokio::time::timeout(timeout, run).await {
                 Ok(output) => output,
                 Err(_) => {
+                    // As in Python, a timeout stops the group even if the leader has exited:
+                    // its descendants may still hold the pipes.
+                    group.kill();
                     return Err(SandboxError::new(
                         ErrorCode::ExecTimeout,
                         format!("Command `{}` timed out after {:?}", argv.join(" "), timeout),
                     ));
                 }
             },
-        };
-        let output = output.map_err(|e| {
-            SandboxError::new(
-                ErrorCode::ExecTransportError,
-                format!("Failed to run `{}`: {e}", argv.join(" ")),
-            )
-        })?;
+        }
+        .map_err(transport)?;
         Ok(ExecResult {
-            stdout: output.stdout,
-            stderr: output.stderr,
-            exit_code: output.status.code().unwrap_or(-1),
+            stdout,
+            stderr,
+            exit_code: status.code().unwrap_or(-1),
         })
     }
 
@@ -2265,78 +2447,17 @@ impl SandboxSession for UnixLocalSandboxSession {
         contents: &[u8],
         user: Option<&crate::sandbox::types::User>,
     ) -> SandboxResult<()> {
-        if user.is_some() {
-            // A run-as user goes through `exec`: the contents are staged and then hard-linked
-            // into place, which fails for any name that exists by then.
-            if self.read_file_as(path, user).await.is_ok() {
-                return Err(SandboxError::new(
-                    ErrorCode::ApplyPatchInvalidPath,
-                    format!("`{path}` already exists"),
-                ));
-            }
-            let target = self.normalize_path_for_write(path)?;
-            let parent = target.rsplit_once('/').map_or("/", |(parent, _)| parent);
-            self.mkdir_as(parent, true, user).await?;
-            let host = self.host_path_for(path, true).await?;
-            self.run_after_validate(&host);
-            return self.write_file_as_with(path, contents, user, true).await;
-        }
-        use tokio::io::AsyncWriteExt as _;
-        let host = self.host_path_for(path, true).await?;
-        if let Some(parent) = host.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                SandboxError::new(
-                    ErrorCode::WorkspaceWriteTypeError,
-                    format!("Failed to create `{}`: {e}", parent.display()),
-                )
-            })?;
-        }
-        self.run_after_validate(&host);
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&host)
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    SandboxError::new(
-                        ErrorCode::ApplyPatchInvalidPath,
-                        format!("`{path}` already exists"),
-                    )
-                } else {
-                    SandboxError::new(
-                        ErrorCode::WorkspaceWriteTypeError,
-                        format!("Failed to write `{path}`: {e}"),
-                    )
-                }
-            })?;
-        let failed = |e: std::io::Error| {
-            SandboxError::new(
-                ErrorCode::WorkspaceWriteTypeError,
-                format!("Failed to write `{path}`: {e}"),
-            )
-        };
-        let handle = file.metadata().await.map_err(failed)?;
-        if let Err(error) = self.verify_opened(&handle, &host, path, true).await {
-            // This call created the file, so a creation that landed outside is undone.
-            self.discard_created(&handle, &host).await;
-            return Err(error);
-        }
-        // From here the name is claimed. A failure leaves whatever was written and the file is
-        // never deleted: another process may already own it, and retrying without looking is
-        // unsafe, which the error says.
-        let incomplete = |_: std::io::Error| {
-            SandboxError::new(
-                ErrorCode::WorkspaceArchiveWriteError,
-                INCOMPLETE_CREATE_MESSAGE,
-            )
-            .with_context("path", host.to_string_lossy())
-            .with_retryable(false)
-        };
-        file.write_all(contents).await.map_err(incomplete)?;
-        // `tokio::fs::File` hands its writes to a blocking thread, and dropping it does not wait
-        // for them. Without a flush a caller that reads the file straight back can see it empty.
-        file.flush().await.map_err(incomplete)
+        self.create_new_file(path, contents, user, false).await
+    }
+
+    /// Claim the leaf exclusively with mode `0600` set at creation, before any byte is written.
+    async fn write_new_private_file(
+        &self,
+        path: &str,
+        contents: &[u8],
+        user: Option<&crate::sandbox::types::User>,
+    ) -> SandboxResult<()> {
+        self.create_new_file(path, contents, user, true).await
     }
 
     /// Compare device and inode of the two leaves directly instead of shelling out to `test`.

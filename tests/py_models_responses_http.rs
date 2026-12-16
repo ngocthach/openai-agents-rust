@@ -979,6 +979,7 @@ fn model_advice(
             stream: false,
             previous_response_id: previous,
             conversation_id: None,
+            has_hosted_mcp: false,
         })
         .expect("advice")
 }
@@ -1036,5 +1037,78 @@ async fn retry_advice_keeps_transport_failures_retryable_and_ambiguous() {
             advice.normalized.expect("normalized").is_network_error,
             "{previous:?}"
         );
+    }
+}
+
+/// Python's `test_hosted_mcp_does_not_repeat_http_request`: a request offering a hosted MCP tool
+/// may have started a remote MCP call before its 5xx, so it is sent once, stateless or stateful.
+/// The same failure without hosted MCP is replayed under the same policy.
+#[tokio::test(start_paused = true)]
+async fn hosted_mcp_request_is_not_repeated_after_a_server_error() {
+    use openai_agents_sdk::model_settings::ModelRetrySettings;
+    use openai_agents_sdk::retry::retry_policies;
+    use openai_agents_sdk::tool::{HostedMCPTool, Tool};
+
+    for hosted in [true, false] {
+        for streamed in [false, true] {
+            for previous_id in [None, Some("resp_prev")] {
+                let case = format!("hosted={hosted} streamed={streamed} previous={previous_id:?}");
+                let server = mock_server(
+                    vec![Reply::Status(
+                        500,
+                        json!({"error": {"message": "server error"}}),
+                        vec![],
+                    )],
+                    None,
+                )
+                .await;
+                let mut agent = Agent::<()>::new("test")
+                    .with_model_instance(Arc::new(server.model("test-model")))
+                    .with_model_settings(ModelSettings {
+                        retry: Some(ModelRetrySettings {
+                            max_retries: Some(1),
+                            policy: Some(retry_policies::provider_suggested()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    });
+                if hosted {
+                    agent = agent.with_tool(Tool::HostedMCP(HostedMCPTool::new(json!({
+                        "type": "mcp",
+                        "server_label": "server",
+                        "server_url": "https://example.invalid/mcp",
+                        "require_approval": "never",
+                    }))));
+                }
+                let mut options = quiet_options();
+                if let Some(id) = previous_id {
+                    options = options.previous_response_id(id);
+                }
+                let failure = if streamed {
+                    let mut result = Runner::run_streamed_with_options(&agent, "start", options);
+                    let mut failure = None;
+                    let mut events = std::pin::pin!(result.stream_events());
+                    while let Some(event) = events.next().await {
+                        if let Err(error) = event {
+                            failure = Some(error);
+                        }
+                    }
+                    failure
+                } else {
+                    Runner::run_with_options(&agent, "start", options)
+                        .await
+                        .err()
+                };
+                assert!(
+                    matches!(failure, Some(AgentsError::ApiError { status: 500, .. })),
+                    "{case}: {failure:?}"
+                );
+                let requests = server.requests();
+                if hosted {
+                    assert_eq!(requests[0].body["tools"][0]["type"], "mcp", "{case}");
+                }
+                assert_eq!(requests.len(), if hosted { 1 } else { 2 }, "{case}");
+            }
+        }
     }
 }

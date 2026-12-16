@@ -28,6 +28,7 @@ fn create_op(path: &str, diff: &str) -> ApplyPatchOperation {
         path: path.to_string(),
         diff: Some(diff.to_string()),
         move_to: None,
+        call_id: None,
     }
 }
 

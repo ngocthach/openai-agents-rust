@@ -1076,11 +1076,15 @@ async fn codex_tool_streaming_drains_events_before_stream_error() {
 #[tokio::test]
 async fn codex_tool_joins_structured_inputs() {
     let fake = FakeCodex::with_events(&done_events("thread-1"));
-    let tool: FunctionTool<()> =
-        codex_tool(CodexToolOptions::new().with_codex(fake.client())).unwrap();
+    let tool: FunctionTool<()> = codex_tool(
+        CodexToolOptions::new()
+            .with_codex(fake.client())
+            .with_image_attachments([("image-1", "/a.png")]),
+    )
+    .unwrap();
     let arguments = json!({"inputs": [
         {"type": "text", "text": "first", "path": ""},
-        {"type": "local_image", "path": "/a.png", "text": null},
+        {"type": "local_image", "path": "image-1", "text": null},
         {"type": "text", "text": "second", "path": ""},
     ]})
     .to_string();

@@ -113,7 +113,9 @@ impl OpenAIResponsesModel {
                 json!(includes.into_iter().collect::<Vec<_>>()),
             );
         }
-        if let Some(converted) = converted_tool_choice {
+        if let Some(converted) = converted_tool_choice
+            .map(|choice| prefer_function_named_like_hosted_tool(choice, body.get("tools")))
+        {
             let omit = req.prompt.is_some() && !has_tools && converted.is_object();
             if !omit {
                 body.insert("tool_choice".into(), converted);
@@ -407,6 +409,61 @@ fn validate_named_function_tool_choice(choice: &str, surfaces: &ToolSurfaces) ->
         ));
     }
     Ok(())
+}
+
+/// A hosted-tool choice such as `web_search` names a directly callable function of that name
+/// when no such hosted tool is offered but the function is. Port of the hosted branch of
+/// `Converter.convert_tool_choice`.
+fn prefer_function_named_like_hosted_tool(choice: Value, tools: Option<&Value>) -> Value {
+    const HOSTED: &[&str] = &[
+        "code_interpreter",
+        "computer_use_preview",
+        "file_search",
+        "image_generation",
+        "mcp",
+        "programmatic_tool_calling",
+        "web_search",
+        "web_search_preview",
+    ];
+    let Some(name) = choice
+        .as_object()
+        .filter(|o| o.len() == 1)
+        .and_then(|o| o.get("type"))
+        .and_then(Value::as_str)
+        .filter(|n| HOSTED.contains(n))
+    else {
+        return choice;
+    };
+    let tools = tools
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let field = |t: &Value, k: &str| t.get(k).and_then(Value::as_str).map(str::to_string);
+    // The web search tool is offered as `web_search` for both search selectors.
+    let hosted_type = if name == "web_search_preview" {
+        "web_search"
+    } else {
+        name
+    };
+    let hosted_offered = tools
+        .iter()
+        .any(|t| field(t, "type").as_deref() == Some(hosted_type));
+    let function_offered = tools.iter().any(|t| {
+        field(t, "type").as_deref() == Some("function")
+            && field(t, "name").as_deref() == Some(name)
+            && !t
+                .get("defer_loading")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            && t.get("allowed_callers")
+                .and_then(Value::as_array)
+                .filter(|callers| !callers.is_empty())
+                .is_none_or(|callers| callers.iter().any(|c| c == "direct"))
+    });
+    if !hosted_offered && function_offered {
+        return json!({"type": "function", "name": name});
+    }
+    choice
 }
 
 /// Port of `Converter._convert_builtin_computer_tool_choice`.
@@ -848,6 +905,18 @@ pub(crate) fn finish_response_span(
     });
 }
 
+/// Record the usage a failed or incomplete response reported on its span.
+fn record_terminal_usage_on_span(span: &Span, error: &AgentsError) {
+    let Some(terminal) = error.terminal_usage() else {
+        return;
+    };
+    span.update_data(|d| {
+        if let SpanData::Response { usage, .. } = d {
+            *usage = Some(terminal.to_span_usage());
+        }
+    });
+}
+
 /// Expand each stream item into zero or more items, optionally ending the stream afterwards.
 ///
 /// Python yields a terminal event to the consumer and then stops reading the stream: a
@@ -898,6 +967,33 @@ impl Model for OpenAIResponsesModel {
         self.client.is_openai_api()
     }
 
+    /// A prompt that owns the model (the model name is not sent) owns its reasoning and text
+    /// settings too, so the defaults of the configured model name are not sent with it; raw
+    /// `reasoning` / `text` extra args replace them as well.
+    fn request_settings(
+        &self,
+        settings: crate::model_settings::ModelSettings,
+        context: &crate::models::RequestSettingsContext<'_>,
+    ) -> crate::model_settings::ModelSettings {
+        let extra = |key: &str| {
+            settings
+                .extra_args
+                .as_ref()
+                .is_some_and(|e| e.contains_key(key))
+        };
+        let prompt_owns_model = context.prompt.is_some() && !self.model_is_explicit;
+        let (reasoning, verbosity) = (
+            prompt_owns_model || extra("reasoning"),
+            prompt_owns_model || extra("text"),
+        );
+        crate::models::default_models::omit_model_defaults(
+            settings,
+            context.implicit_fields,
+            reasoning,
+            verbosity,
+        )
+    }
+
     async fn get_response(&self, request: ModelRequest) -> Result<ModelResponse> {
         let body = self.build_request_body(&request, false)?;
         let span = response_span(request.tracing.is_disabled());
@@ -935,8 +1031,9 @@ impl Model for OpenAIResponsesModel {
                 trusted_response_id,
             ),
             Err(e) => {
+                record_terminal_usage_on_span(&span, e);
                 record_model_error_on_span(&span, "Error getting response", e, include_data);
-                crate::logger::log_model_action_error("Error getting response", e);
+                crate::logger::log_model_and_tool_action_error("Error getting response", e);
             }
         }
         guard.disarm();
@@ -963,7 +1060,7 @@ impl Model for OpenAIResponsesModel {
             Ok(s) => s,
             Err(e) => {
                 record_model_error_on_span(&span, "Error streaming response", &e, include_data);
-                crate::logger::log_model_action_error("Error streaming response", &e);
+                crate::logger::log_model_and_tool_action_error("Error streaming response", &e);
                 span.finish();
                 return Err(e);
             }
@@ -996,6 +1093,7 @@ impl Model for OpenAIResponsesModel {
                     }
                     if is_terminal_failure_event(&ty) {
                         let err = terminal_failure_error(&ty, &event);
+                        record_terminal_usage_on_span(span, &err);
                         record_model_error_on_span(
                             span,
                             "Error streaming response",
@@ -1009,7 +1107,7 @@ impl Model for OpenAIResponsesModel {
                 }
                 Err(e) => {
                     record_model_error_on_span(span, "Error streaming response", &e, include_data);
-                    crate::logger::log_model_action_error("Error streaming response", &e);
+                    crate::logger::log_model_and_tool_action_error("Error streaming response", &e);
                     (vec![Err(e)], false)
                 }
             }

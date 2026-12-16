@@ -182,6 +182,10 @@ pub struct ModelRetryAdviceRequest<'a> {
     pub previous_response_id: Option<&'a str>,
     /// `conversation_id` of the request.
     pub conversation_id: Option<&'a str>,
+    /// Whether the request offers a hosted MCP tool or forwards an MCP approval response: a
+    /// remote MCP call it started may already have run, so a status code alone cannot show
+    /// that replaying it is safe.
+    pub has_hosted_mcp: bool,
 }
 
 /// A retry decision returned by a policy.
@@ -602,7 +606,8 @@ pub fn get_openai_retry_advice(request: &ModelRetryAdviceRequest<'_>) -> Option<
         return Some(ModelRetryAdvice {
             suggested: Some(true),
             retry_after: normalized.retry_after,
-            replay_safety: stateful.then_some(ReplaySafety::Safe),
+            // An HTTP status alone cannot establish whether a hosted MCP operation already ran.
+            replay_safety: (stateful && !request.has_hosted_mcp).then_some(ReplaySafety::Safe),
             reason,
             normalized: Some(normalized),
             response_started: false,
@@ -637,6 +642,7 @@ pub(crate) fn evaluate_retry(
         policy,
         stream,
         false,
+        false,
         emitted_retry_unsafe_event,
         provider_advice,
         previous_response_id,
@@ -653,6 +659,7 @@ pub(crate) fn evaluate_retry_for(
     policy: &RetryPolicy,
     stream: bool,
     replay_unsafe_request: bool,
+    has_hosted_mcp: bool,
     emitted_retry_unsafe_event: bool,
     provider_advice: Option<&ModelRetryAdvice>,
     previous_response_id: Option<&str>,
@@ -731,8 +738,10 @@ pub(crate) fn evaluate_retry_for(
     if replay_unsafe_request && !(decision.approves_replay || safe_replay) {
         return veto(&decision);
     }
-    // Stateful requests fail closed unless the replay is approved.
-    if ctx.stateful_request()
+    // A request that may have advanced a conversation or invoked a hosted MCP tool fails closed:
+    // an application approval covers only a provider-marked unsafe failure, never unknown
+    // safety.
+    if (ctx.stateful_request() || has_hosted_mcp)
         && !(decision.approves_replay
             || safe_replay
             || (decision.approve_unsafe_replay && unsafe_replay))
@@ -786,6 +795,7 @@ mod tests {
             stream: false,
             previous_response_id: None,
             conversation_id: None,
+            has_hosted_mcp: false,
         })
         .unwrap();
         assert_eq!(advice.suggested, Some(true));
@@ -817,6 +827,7 @@ mod tests {
             stream: false,
             previous_response_id: None,
             conversation_id: None,
+            has_hosted_mcp: false,
         });
         let d = evaluate_retry(
             &err,
@@ -866,6 +877,7 @@ mod tests {
             stream: false,
             previous_response_id: Some("resp_1"),
             conversation_id: None,
+            has_hosted_mcp: false,
         });
         let d = evaluate_retry(
             &err,

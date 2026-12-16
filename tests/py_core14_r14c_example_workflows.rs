@@ -766,7 +766,7 @@ async fn a_failing_nested_tool_does_not_cost_the_parent_its_sibling_outputs() {
             ("inner_ok".to_string(), "Investigation: ok".to_string()),
             (
                 "inner_cancel".to_string(),
-                "An error occurred while running the tool. Please try again.".to_string()
+                "An error occurred while running the tool.".to_string()
             ),
         ]
     );

@@ -49,7 +49,7 @@ fn response_child(response_id: &str) -> Value {
                 "input_tokens": 1,
                 "output_tokens": 1,
                 "total_tokens": 2,
-                "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+                "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0, "cache_write_tokens_details": null},
                 "output_tokens_details": {"reasoning_tokens": 0},
             },
         },
@@ -67,7 +67,7 @@ fn zero_usage_response_child(response_id: &str) -> Value {
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "total_tokens": 0,
-                "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+                "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0, "cache_write_tokens_details": null},
                 "output_tokens_details": {"reasoning_tokens": 0},
             },
         },
@@ -179,6 +179,11 @@ async fn stream_response_failed_or_incomplete_terminal_event_creates_trace() {
         // Python's dummy response has no status, so the error text carries no `status=` detail.
         let mut terminal_response = responses_object("dummy-id-terminal", status, None, None);
         terminal_response["status"] = Value::Null;
+        terminal_response["usage"] = json!({
+            "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 0}
+        });
         let endpoint = start_model_endpoint(vec![ModelReply::Sse(vec![json!({
             "type": terminal_event_type,
             "sequence_number": 0,
@@ -217,6 +222,14 @@ async fn stream_response_failed_or_incomplete_terminal_event_creates_trace() {
                             )
                         },
                     },
+                    "data": {"usage": {
+                        "requests": 1, "input_tokens": 0, "output_tokens": 0, "total_tokens": 0,
+                        "input_tokens_details": {
+                            "cached_tokens": 0, "cache_write_tokens": 0,
+                            "cache_write_tokens_details": null
+                        },
+                        "output_tokens_details": {"reasoning_tokens": 0}
+                    }},
                 }],
             })],
             "{terminal_event_type}"

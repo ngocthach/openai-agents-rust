@@ -64,7 +64,7 @@ async fn a_failed_handoff_invocation_recovers_when_a_formatter_is_set() {
         .unwrap();
     assert_eq!(
         output.as_str(),
-        Some("An error occurred while running the tool. Please try again.")
+        Some("An error occurred while running the tool.")
     );
     // The error text reaches the next model call as the handoff tool's output.
     let second = &model.calls()[1];

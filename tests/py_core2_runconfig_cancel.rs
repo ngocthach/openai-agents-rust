@@ -475,60 +475,88 @@ impl Computer for FakeComputer {
 
 /// Python runs the tool while the parallel guardrail is still pending and cancels then. Rust
 /// waits for parallel input guardrails before it executes tools (see the parity report), so
-/// the cancel lands while the guardrail is pending; the cleanup claim is the same.
+/// the cancel lands while the guardrail is pending; the cleanup claim is the same. Cancelling
+/// again while the computer is being disposed, in either mode, does not stop the cleanup.
 #[tokio::test]
 async fn cancel_with_pending_parallel_input_guardrail_finishes_cleanup() {
     setup();
-    let guardrail_started = Arc::new(tokio::sync::Notify::new());
-    let disposed = Arc::new(AtomicUsize::new(0));
+    let sequences: [&[CancelMode]; 3] = [
+        &[],
+        &[CancelMode::Immediate],
+        &[CancelMode::AfterTurn, CancelMode::Immediate],
+    ];
+    for escalate in [false, true] {
+        for sequence in sequences {
+            let case = format!("escalate={escalate} sequence={sequence:?}");
+            let guardrail_started = Arc::new(tokio::sync::Notify::new());
+            let disposal_started = Arc::new(tokio::sync::Notify::new());
+            let allow_disposal = Arc::new(tokio::sync::Notify::new());
+            let disposed = Arc::new(AtomicUsize::new(0));
 
-    let started = guardrail_started.clone();
-    let guardrail = InputGuardrail::<()>::new("slow_guardrail", move |_ctx, _agent, _input| {
-        let started = started.clone();
-        async move {
-            started.notify_one();
-            std::future::pending::<()>().await;
-            Ok(GuardrailFunctionOutput::new(Value::Null, false))
-        }
-    });
-    let slow_tool =
-        FunctionTool::<()>::new("slow_tool", "slow", move |_ctx, _a: AnyArgs| async move {
-            std::future::pending::<()>().await;
-            Ok("unreachable".to_string())
-        });
-    let counter = disposed.clone();
-    let computer_tool = ComputerTool::<()>::from_provider(
-        || async { Ok(Arc::new(FakeComputer) as Arc<dyn Computer>) },
-        move |_computer| {
-            let counter = counter.clone();
-            async move {
-                counter.fetch_add(1, Ordering::SeqCst);
+            let started = guardrail_started.clone();
+            let guardrail =
+                InputGuardrail::<()>::new("slow_guardrail", move |_ctx, _agent, _input| {
+                    let started = started.clone();
+                    async move {
+                        started.notify_one();
+                        std::future::pending::<()>().await;
+                        Ok(GuardrailFunctionOutput::new(Value::Null, false))
+                    }
+                });
+            let slow_tool =
+                FunctionTool::<()>::new("slow_tool", "slow", move |_ctx, _a: AnyArgs| async move {
+                    std::future::pending::<()>().await;
+                    Ok("unreachable".to_string())
+                });
+            let counter = disposed.clone();
+            let (dispose_started, allow) = (disposal_started.clone(), allow_disposal.clone());
+            let computer_tool = ComputerTool::<()>::from_provider(
+                || async { Ok(Arc::new(FakeComputer) as Arc<dyn Computer>) },
+                move |_computer| {
+                    let counter = counter.clone();
+                    let (dispose_started, allow) = (dispose_started.clone(), allow.clone());
+                    async move {
+                        dispose_started.notify_one();
+                        allow.notified().await;
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            );
+            let agent = Agent::<()>::new("A")
+                .with_model_instance(scripted(vec![vec![function_call_with_id(
+                    "slow_tool",
+                    "{}",
+                    "call_1",
+                )]]))
+                .with_tool(slow_tool)
+                .with_tool(computer_tool)
+                .with_input_guardrail(guardrail);
+            let mut result = Runner::run_streamed(&agent, "hi");
+            let cancel = result.cancel_handle();
+            let consumer = tokio::spawn(async move {
+                consume_with(&mut result, |_, _| {}).await;
+            });
+            tokio::time::timeout(Duration::from_secs(2), guardrail_started.notified())
+                .await
+                .expect("guardrail started");
+            if escalate {
+                cancel.cancel(CancelMode::AfterTurn);
             }
-        },
-    );
-    let agent = Agent::<()>::new("A")
-        .with_model_instance(scripted(vec![vec![function_call_with_id(
-            "slow_tool",
-            "{}",
-            "call_1",
-        )]]))
-        .with_tool(slow_tool)
-        .with_tool(computer_tool)
-        .with_input_guardrail(guardrail);
-    let mut result = Runner::run_streamed(&agent, "hi");
-    let cancel = result.cancel_handle();
-    let consumer = tokio::spawn(async move {
-        consume_with(&mut result, |_, _| {}).await;
-    });
-    tokio::time::timeout(Duration::from_secs(2), guardrail_started.notified())
-        .await
-        .expect("guardrail started");
-    cancel.cancel(CancelMode::Immediate);
-    tokio::time::timeout(Duration::from_secs(2), consumer)
-        .await
-        .expect("consumer finished")
-        .unwrap();
-    assert_eq!(disposed.load(Ordering::SeqCst), 1);
+            cancel.cancel(CancelMode::Immediate);
+            tokio::time::timeout(Duration::from_secs(2), disposal_started.notified())
+                .await
+                .unwrap_or_else(|_| panic!("{case}: disposal started"));
+            for mode in sequence {
+                cancel.cancel(*mode);
+            }
+            allow_disposal.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), consumer)
+                .await
+                .unwrap_or_else(|_| panic!("{case}: consumer finished"))
+                .unwrap();
+            assert_eq!(disposed.load(Ordering::SeqCst), 1, "{case}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

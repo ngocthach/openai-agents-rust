@@ -17,7 +17,7 @@ use aes::Aes128;
 use aes::cipher::block_padding::Pkcs7;
 use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
 use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE as B64_URL;
+use base64::engine::general_purpose::{STANDARD as B64_STANDARD, URL_SAFE as B64_URL};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
@@ -159,9 +159,32 @@ impl Fernet {
     }
 }
 
-/// Decode the url-safe base64 token body. Padding is required, as in Python.
+/// Decode the token body as Python's Fernet does, through `urlsafe_b64decode`: bytes outside
+/// the alphabet, such as a byte order mark, are dropped. The HMAC still covers every decoded
+/// byte, so the leniency cannot make a forged token verify.
 fn decode(token: &str) -> Result<Vec<u8>, FernetError> {
-    B64_URL.decode(token).map_err(|_| FernetError::Malformed)
+    urlsafe_b64decode(token).ok_or(FernetError::Malformed)
+}
+
+/// Decode base64 the way Python's `base64.urlsafe_b64decode` does, for keys and tokens alike.
+///
+/// That function only *translates* `-` to `+` and `_` to `/` and then calls `b64decode` with
+/// `validate=False`, so it still accepts standard-alphabet `+` and `/` and silently discards
+/// bytes outside the alphabet, such as a trailing newline from an environment-mounted secret.
+/// Padding is still required. Reproducing exactly this matters: a key from
+/// `openssl rand -base64 32` usually contains `+` or `/`, and a stricter decoder would fall
+/// back to the raw string bytes and derive a different key than Python.
+pub(super) fn urlsafe_b64decode(encoded: &str) -> Option<Vec<u8>> {
+    let normalized: String = encoded
+        .chars()
+        .map(|c| match c {
+            '-' => '+',
+            '_' => '/',
+            other => other,
+        })
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '+' || *c == '/' || *c == '=')
+        .collect();
+    B64_STANDARD.decode(normalized).ok()
 }
 
 /// Validate the token layout and read its unauthenticated header fields.

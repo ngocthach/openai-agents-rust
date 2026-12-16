@@ -1,6 +1,8 @@
 //! Optional helpers: handoff filters, recommended handoff prompts and agent graph
 //! visualization. Mirrors `agents.extensions`.
 
+#[cfg(feature = "a2a")]
+pub mod a2a;
 pub mod handoff_filters;
 pub mod handoff_prompt;
 pub mod models;

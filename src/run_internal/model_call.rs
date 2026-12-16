@@ -1,5 +1,6 @@
 //! Model invocation with runner-managed retries, per-attempt timeouts and streaming.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,9 +11,11 @@ use super::EventSink;
 use crate::error::{AgentsError, Result};
 use crate::items::ModelResponse;
 use crate::model_settings::ModelRetrySettings;
-use crate::models::interface::{Model, ModelRequest};
+use crate::models::interface::{Model, ModelRequest, ToolSpec};
 use crate::models::openai_responses::parse_response;
+use crate::run_context::RunContext;
 use crate::stream_events::StreamEvent;
+use crate::usage::Usage;
 
 fn is_conversation_locked(e: &AgentsError) -> bool {
     match e {
@@ -104,9 +107,26 @@ async fn consume_stream<C: Send + Sync + 'static>(
     // Items the stream finished one by one. Some backends leave the terminal response's output
     // empty and only report items through `response.output_item.done`.
     let mut streamed_output: Vec<Value> = Vec::new();
+    // What the stream showed before it ended, reported when no `response.completed` arrives.
+    let mut event_count = 0usize;
+    let mut last_event_type: Option<String> = None;
+    let mut response_id: Option<String> = None;
+    let mut request_id: Option<String> = None;
     while let Some(ev) = stream.next().await {
         let ev = ev?;
         let ty = ev.get("type").and_then(Value::as_str).unwrap_or_default();
+        event_count += 1;
+        last_event_type = ev.get("type").and_then(Value::as_str).map(str::to_string);
+        if let Some(response) = ev.get("response").filter(|r| r.is_object()) {
+            response_id = response
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            request_id = response
+                .get(crate::models::openai_responses::STREAM_REQUEST_ID_KEY)
+                .and_then(Value::as_str)
+                .map(str::to_string);
+        }
         if !RETRY_SAFE_STREAM_EVENTS.contains(&ty) {
             *started = true;
         }
@@ -160,8 +180,47 @@ async fn consume_stream<C: Send + Sync + 'static>(
         }
     }
     final_response.ok_or_else(|| {
-        AgentsError::model_behavior("Model stream ended without a response.completed event")
+        // Python's `repr` of each value, so reports read the same from both SDKs.
+        let repr = |v: &Option<String>| v.as_ref().map_or("None".to_string(), |s| format!("'{s}'"));
+        AgentsError::model_behavior(format!(
+            "Model did not produce a final response! The stream ended before a \
+             response.completed event was received. event_count={event_count}, \
+             last_event_type={}, response_id={}, request_id={}. Share these IDs when reporting \
+             this issue; None means no value was observed.",
+            repr(&last_event_type),
+            repr(&response_id),
+            repr(&request_id),
+        ))
     })
+}
+
+/// Usage that failed attempts of one model call reported, keyed by 1-based attempt number.
+/// Whatever is left when the call ends without a response (an error, or the caller dropping the
+/// call) is added to the run's usage. Port of `record_failed_attempt_usage_on_error`.
+struct ReportedAttemptUsage<'a, C> {
+    run_ctx: &'a RunContext<C>,
+    by_attempt: BTreeMap<u64, Usage>,
+}
+
+impl<C> Drop for ReportedAttemptUsage<'_, C> {
+    fn drop(&mut self) {
+        for usage in self.by_attempt.values() {
+            self.run_ctx.add_usage(usage);
+        }
+    }
+}
+
+/// Whether the request offers a hosted MCP tool or forwards an MCP approval response. A forwarded
+/// approval can trigger remote work even without a tool definition on this turn. Read from the
+/// request as sent, so a model input filter's changes count.
+fn has_hosted_mcp(request: &ModelRequest) -> bool {
+    request.tools.iter().any(|tool| {
+        matches!(tool, ToolSpec::Hosted { param, .. }
+            if param.get("type").and_then(Value::as_str) == Some("mcp"))
+    }) || request
+        .input
+        .iter()
+        .any(|item| item.item_type() == Some("mcp_approval_response"))
 }
 
 /// Whether provider-managed (hidden SDK) retries are off for this attempt. Port of
@@ -171,9 +230,9 @@ fn should_disable_provider_retries(
     retry: Option<&ModelRetrySettings>,
     attempt: u32,
     stateful: bool,
-    replay_unsafe_request: bool,
+    requires_explicit_retry: bool,
 ) -> bool {
-    if replay_unsafe_request {
+    if requires_explicit_retry {
         return true;
     }
     if let Some(retry) = retry
@@ -253,27 +312,39 @@ async fn scope_retry_flags<T>(
 /// `replay_unsafe_request` is set when the request carries application-local side effects that
 /// may already have run (a Programmatic Tool Calling tool): hidden provider retries are off and
 /// the runner only retries with the provider's own approval.
+///
+/// Failed attempts whose response reported usage (a `response.failed` or `response.incomplete`
+/// response) are counted with those tokens: on success they join the response's usage, and when
+/// the call fails or is cancelled they are added to `run_ctx`'s usage.
 pub(crate) async fn call_model<C: Send + Sync + 'static>(
     model: &Arc<dyn Model>,
     request: ModelRequest,
     sink: Option<&EventSink<C>>,
     replay_unsafe_request: bool,
+    run_ctx: &RunContext<C>,
 ) -> Result<ModelResponse> {
+    let mut reported = ReportedAttemptUsage {
+        run_ctx,
+        by_attempt: BTreeMap::new(),
+    };
     let settings = request.model_settings.clone();
     let stateful = request.previous_response_id.is_some() || request.conversation_id.is_some();
+    let has_hosted_mcp = has_hosted_mcp(&request);
+    // A hosted MCP request is replayed only on the runner's explicit decision.
+    let requires_explicit_retry = replay_unsafe_request || has_hosted_mcp;
     let mut attempt: u32 = 0;
     let mut request_attempt: u32 = 1;
     let mut locked_attempts: u32 = 0;
     // Every attempt that failed and was retried still consumed a model request.
     let mut failed_attempts: u64 = 0;
     let disable_ws = should_disable_websocket_retry(settings.retry.as_ref(), replay_unsafe_request);
-    loop {
+    let err = loop {
         let mut started = false;
         let disable_provider = should_disable_provider_retries(
             settings.retry.as_ref(),
             request_attempt,
             stateful,
-            replay_unsafe_request,
+            requires_explicit_retry,
         );
         let attempt_future = async {
             match sink {
@@ -298,15 +369,22 @@ pub(crate) async fn call_model<C: Send + Sync + 'static>(
         .await;
         let err = match result {
             Ok(mut r) => {
-                r.usage.apply_retry_attempt_usage(failed_attempts);
+                let by_attempt = std::mem::take(&mut reported.by_attempt);
+                r.usage
+                    .apply_retry_attempt_usage_with(failed_attempts, &by_attempt);
                 return Ok(r);
             }
             Err(e) => e,
         };
-        if started {
-            return Err(err);
+        if let Some(usage) = err.terminal_usage() {
+            reported
+                .by_attempt
+                .insert(u64::from(request_attempt), usage.clone());
         }
-        if !replay_unsafe_request
+        if started {
+            break err;
+        }
+        if !requires_explicit_retry
             && is_conversation_locked(&err)
             && preserves_conversation_locked_compatibility(settings.retry.as_ref())
             && locked_attempts < 3
@@ -318,7 +396,7 @@ pub(crate) async fn call_model<C: Send + Sync + 'static>(
             continue;
         }
         let Some(retry) = &settings.retry else {
-            return Err(err);
+            break err;
         };
         if let Some(policy) = &retry.policy {
             let advice = model.get_retry_advice(&crate::retry::ModelRetryAdviceRequest {
@@ -327,6 +405,7 @@ pub(crate) async fn call_model<C: Send + Sync + 'static>(
                 stream: sink.is_some(),
                 previous_response_id: request.previous_response_id.as_deref(),
                 conversation_id: request.conversation_id.as_deref(),
+                has_hosted_mcp,
             });
             let decision = crate::retry::evaluate_retry_for(
                 &err,
@@ -335,13 +414,14 @@ pub(crate) async fn call_model<C: Send + Sync + 'static>(
                 policy,
                 sink.is_some(),
                 replay_unsafe_request,
+                has_hosted_mcp,
                 started,
                 advice.as_ref(),
                 request.previous_response_id.as_deref(),
                 request.conversation_id.as_deref(),
             );
             if !decision.retry {
-                return Err(err);
+                break err;
             }
             attempt += 1;
             failed_attempts += 1;
@@ -357,11 +437,11 @@ pub(crate) async fn call_model<C: Send + Sync + 'static>(
             tokio::time::sleep(delay).await;
             continue;
         }
-        if replay_unsafe_request
+        if requires_explicit_retry
             || attempt >= retry.max_retries_or_default()
             || !is_retryable(&err, &retry.retry_statuses_or_default(), stateful)
         {
-            return Err(err);
+            break err;
         }
         attempt += 1;
         failed_attempts += 1;
@@ -371,5 +451,19 @@ pub(crate) async fn call_model<C: Send + Sync + 'static>(
             &err,
         );
         tokio::time::sleep(retry.delay_for_attempt(attempt)).await;
+    };
+    // A streamed call that ends on a failed response counts every attempt it made, with the
+    // final response's usage. Port of `_record_stream_usage_on_error` and the terminal-event
+    // branch of `run_single_turn_streamed`.
+    if sink.is_some()
+        && (err.terminal_usage().is_some()
+            || (failed_attempts > 0
+                && crate::models::response_terminal::is_failed_response_error(&err)))
+    {
+        let mut usage = err.terminal_usage().cloned().unwrap_or_default();
+        let by_attempt = std::mem::take(&mut reported.by_attempt);
+        usage.apply_retry_attempt_usage_with(failed_attempts, &by_attempt);
+        run_ctx.add_usage(&usage);
     }
+    Err(err)
 }

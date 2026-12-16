@@ -197,10 +197,7 @@ pub fn response_to_stream_events(response: &ModelResponse) -> Vec<Value> {
                 "output_tokens": response.usage.output_tokens,
                 "total_tokens": response.usage.total_tokens,
                 // The streamed usage carries the same token details as the non-streamed response.
-                "input_tokens_details": {
-                    "cached_tokens": response.usage.input_tokens_details.cached_tokens,
-                    "cache_write_tokens": response.usage.input_tokens_details.cache_write_tokens,
-                },
+                "input_tokens_details": response.usage.input_tokens_details.to_python_json(),
                 "output_tokens_details": {
                     "reasoning_tokens": response.usage.output_tokens_details.reasoning_tokens,
                 },
@@ -1203,10 +1200,7 @@ fn completed_response_value(response: &ModelResponse) -> Value {
     }
     // A provider payload that already carries token details keeps them verbatim.
     if usage.get("input_tokens_details").is_none() {
-        usage["input_tokens_details"] = json!({
-            "cached_tokens": response.usage.input_tokens_details.cached_tokens,
-            "cache_write_tokens": response.usage.input_tokens_details.cache_write_tokens,
-        });
+        usage["input_tokens_details"] = response.usage.input_tokens_details.to_python_json();
     }
     if usage.get("output_tokens_details").is_none() {
         usage["output_tokens_details"] =

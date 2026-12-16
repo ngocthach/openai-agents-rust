@@ -773,6 +773,7 @@ fn litellm_get_retry_advice_uses_response_headers() {
             stream: false,
             previous_response_id: None,
             conversation_id: None,
+            has_hosted_mcp: false,
         })
         .expect("advice");
 
@@ -808,9 +809,54 @@ async fn litellm_get_retry_advice_keeps_stateful_transport_failures_ambiguous() 
             stream: false,
             previous_response_id: Some("resp_prev"),
             conversation_id: None,
+            has_hosted_mcp: false,
         })
         .expect("advice");
 
     assert_eq!(advice.suggested, Some(true));
     assert_eq!(advice.replay_safety, None);
+}
+
+/// Python: `test_runner_raw_effort_overrides_litellm_model_default`: a raw `reasoning_effort`
+/// in `extra_args` or `extra_body` replaces the model name's default effort.
+#[tokio::test]
+async fn runner_raw_effort_overrides_the_model_default() {
+    for (id, settings) in [
+        (
+            "extra_args",
+            ModelSettings {
+                extra_args: Some(map(&[("reasoning_effort", json!("high"))])),
+                ..Default::default()
+            },
+        ),
+        (
+            "extra_body",
+            ModelSettings {
+                extra_body: Some(map(&[("reasoning_effort", json!("high"))])),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let (url, captured) = mock_server(vec![ok_reply("ok")]).await;
+        let model =
+            LitellmModel::with_options("openai/gpt-6-astra", Some(&url), Some("sk-test"), None)
+                .unwrap();
+        let agent = Agent::<()>::new("test").with_model_instance(Arc::new(model));
+        let config = openai_agents_sdk::RunConfig {
+            model_settings: Some(settings),
+            tracing_disabled: true,
+            ..Default::default()
+        };
+        Runner::run_with_options(
+            &agent,
+            "Hello",
+            openai_agents_sdk::RunOptions::new(()).run_config(config),
+        )
+        .await
+        .unwrap();
+
+        let body = captured.lock().unwrap()[0].json();
+        assert_eq!(body["model"], "openai/gpt-6-astra", "{id}");
+        assert_eq!(body["reasoning_effort"], "high", "{id}: {body}");
+    }
 }

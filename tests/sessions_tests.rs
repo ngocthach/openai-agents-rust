@@ -371,7 +371,7 @@ async fn compaction_session_sends_previous_response_id_and_replaces_history() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].method, "POST");
     assert_eq!(requests[0].path, "/v1/responses/compact");
-    assert_eq!(requests[0].body["model"], "gpt-4.1");
+    assert_eq!(requests[0].body["model"], "gpt-6-luna");
     assert_eq!(requests[0].body["previous_response_id"], "resp_42");
     assert!(requests[0].body.get("input").is_none());
 

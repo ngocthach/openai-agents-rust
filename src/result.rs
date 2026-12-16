@@ -263,6 +263,7 @@ impl<C> RunResult<C> {
         s.usage = self.context_wrapper.usage();
         s.approvals = self.context_wrapper.export_approvals();
         s.approval_capabilities = self.context_wrapper.export_approval_capabilities();
+        s.mcp_live_grants = self.context_wrapper.export_mcp_grants();
         s.nested_agent_tool_states = self.context_wrapper.nested_states();
         s
     }
@@ -285,6 +286,30 @@ pub enum CancelMode {
     AfterTurn,
 }
 
+/// Where the error a streamed run failed with came from. Mirrors the values of Python's
+/// `RunResultStreaming.failure_stage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StreamFailureStage {
+    /// The model call: an API error that retries did not recover, a failed terminal event, or a
+    /// stream that ended without one.
+    Model,
+    /// An input guardrail: a tripwire or an error raised by the guardrail itself.
+    InputGuardrail,
+    /// An output guardrail: a tripwire or an error raised by the guardrail itself.
+    OutputGuardrail,
+}
+
+impl StreamFailureStage {
+    /// The name Python uses for the stage.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            StreamFailureStage::Model => "model",
+            StreamFailureStage::InputGuardrail => "input_guardrail",
+            StreamFailureStage::OutputGuardrail => "output_guardrail",
+        }
+    }
+}
+
 /// State a streamed run shares with its [`RunResultStreaming`]: how far the consumer got
 /// through the events, and the immediate-cancel signal.
 #[derive(Debug, Default)]
@@ -298,9 +323,40 @@ pub(crate) struct StreamControl {
     /// Set by the run task once the run has finished, whether or not the consumer has read the
     /// stream. Mirrors `RunResultStreaming.is_complete`, which the Python run sets in its own task.
     finished: AtomicBool,
+    /// The stage of the latest error the run loop raised at its source, with that error's text.
+    failure: std::sync::Mutex<Option<(StreamFailureStage, String)>>,
+    /// The stage of the error the run ended with, once it has ended.
+    final_failure_stage: std::sync::Mutex<Option<StreamFailureStage>>,
 }
 
 impl StreamControl {
+    /// Note that `error` was raised by `stage`. A later failure replaces the note.
+    pub(crate) fn record_failure(&self, stage: StreamFailureStage, error: &AgentsError) {
+        *self.failure.lock().expect("stream control poisoned") = Some((stage, error.to_string()));
+    }
+
+    /// Settle the stage of the run's outcome: the noted stage when the run ended with that very
+    /// error, otherwise none. A replacement error (a failed session save, a hook) never reports
+    /// the stage of the error it replaced.
+    pub(crate) fn settle_failure(&self, outcome: Option<&AgentsError>) {
+        let noted = self.failure.lock().expect("stream control poisoned").take();
+        let stage = match (noted, outcome) {
+            (Some((stage, text)), Some(error)) if error.to_string() == text => Some(stage),
+            _ => None,
+        };
+        *self
+            .final_failure_stage
+            .lock()
+            .expect("stream control poisoned") = stage;
+    }
+
+    fn final_failure_stage(&self) -> Option<StreamFailureStage> {
+        *self
+            .final_failure_stage
+            .lock()
+            .expect("stream control poisoned")
+    }
+
     /// Record that the run task has finished.
     pub(crate) fn mark_finished(&self) {
         self.finished.store(true, Ordering::SeqCst);
@@ -462,6 +518,8 @@ pub struct RunResultStreaming<C> {
     on_complete: Option<StreamCompletionHook>,
     max_turns: Option<usize>,
     run_loop_error: Option<String>,
+    /// Where the error `stream_events` yielded came from, when the SDK can tell.
+    failure_stage: Option<StreamFailureStage>,
     /// Where the run left the state it failed in.
     failure_checkpoint: Option<crate::run::RunCheckpoint>,
 }
@@ -502,6 +560,7 @@ impl<C: Send + Sync + 'static> RunResultStreaming<C> {
             on_complete: None,
             max_turns: None,
             run_loop_error: None,
+            failure_stage: None,
             failure_checkpoint: None,
         }
     }
@@ -636,6 +695,7 @@ impl<C: Send + Sync + 'static> RunResultStreaming<C> {
                         }
                         Err(e) => {
                             this.run_loop_error = Some(e.to_string());
+                            this.failure_stage = this.control.final_failure_stage();
                             // Run the hook before yielding the error: nothing obliges a consumer
                             // to poll again after one, and `while let Some(ev) = next().await`
                             // with `ev?` returns immediately. The hook is a no-op if the
@@ -755,6 +815,17 @@ impl<C: Send + Sync + 'static> RunResultStreaming<C> {
     /// The message of the error the run loop ended with, when it failed.
     pub fn run_loop_error(&self) -> Option<&str> {
         self.run_loop_error.as_deref()
+    }
+
+    /// Where the error [`stream_events`](Self::stream_events) yielded came from. Mirrors
+    /// `RunResultStreaming.failure_stage`.
+    ///
+    /// Read it after the stream yields an error. It names the model call or an input or output
+    /// guardrail when the SDK can identify the source, and is `None` for success, cancellation
+    /// and unknown or ambiguous sources, including tool, hook and session errors. A model failure
+    /// that a retry recovered sets no stage. It does not change the error.
+    pub fn failure_stage(&self) -> Option<StreamFailureStage> {
+        self.failure_stage
     }
 
     /// A human-readable summary. Port of `pretty_print_run_result_streaming`.

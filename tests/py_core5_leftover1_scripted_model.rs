@@ -712,6 +712,7 @@ fn advice_request(error: &AgentsError, stream: bool) -> ModelRetryAdviceRequest<
         stream,
         previous_response_id: None,
         conversation_id: None,
+        has_hosted_mcp: false,
     }
 }
 

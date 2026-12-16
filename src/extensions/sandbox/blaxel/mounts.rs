@@ -29,31 +29,111 @@ const INSTALL_RETRIES: usize = 3;
 const MOUNT_TIMEOUT_SECS: u64 = 60;
 const INSTALL_TIMEOUT_SECS: u64 = 180;
 
-/// gcsfuse has no Alpine package, so the static binary is extracted from the official `.deb`.
-const GCSFUSE_INSTALL_ALPINE: &str = concat!(
-    "apk add --no-cache fuse curl binutils && ",
-    "GCSFUSE_VER=$(curl -s https://api.github.com/repos/GoogleCloudPlatform/gcsfuse/releases/latest",
-    " | grep -o '\"tag_name\": *\"[^\"]*\"' | head -1 | grep -o 'v[0-9.]*') && ",
-    "curl -fsSL https://github.com/GoogleCloudPlatform/gcsfuse/releases/download/",
-    "${GCSFUSE_VER}/gcsfuse_${GCSFUSE_VER#v}_amd64.deb -o /tmp/gcsfuse.deb && ",
-    "cd /tmp && ar x gcsfuse.deb && ",
-    "tar -xf data.tar* -C / && ",
-    "rm -f gcsfuse.deb control.tar* data.tar* debian-binary",
-);
+/// The gcsfuse release installed when an image lacks it. The digests are the published SHA-256
+/// sums of its `.deb` assets
+/// (<https://github.com/GoogleCloudPlatform/gcsfuse/releases/expanded_assets/v4.0.0>).
+const GCSFUSE_VERSION: &str = "4.0.0";
+const GCSFUSE_SHA256_AMD64: &str =
+    "6745fb8d09466d7f091a60f3482fb2481de139bc3655dd11a39b628fd37e6256";
+const GCSFUSE_SHA256_ARM64: &str =
+    "ccff1328d92c0485686cb4e500ad7fb4cd845d54692e4c7af7e28d2541b6b67e";
+/// The SHA-256 of Google's documented ASCII signing key, which limits apt's trust to the
+/// gcsfuse repository.
+const GCSFUSE_GOOGLE_KEY_SHA256: &str =
+    "3ecc63922b7795eb23fdc449ff9396f9114cb3cf186d6f5b53ad4cc3ebfbb11f";
+/// The exit status of an installer whose download did not match its pinned digest.
+const GCSFUSE_CHECKSUM_MISMATCH_EXIT: i32 = 86;
 
-/// gcsfuse on Debian requires the Google Cloud apt repository first.
-const GCSFUSE_INSTALL_DEBIAN: &str = concat!(
-    "DEBIAN_FRONTEND=noninteractive apt-get update -qq && ",
-    "apt-get install -y -qq curl gpg lsb-release && ",
-    "curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg ",
-    "| gpg --dearmor -o /etc/apt/keyrings/gcsfuse.gpg && ",
-    "CODENAME=$(lsb_release -cs) && ",
-    "echo \"deb [signed-by=/etc/apt/keyrings/gcsfuse.gpg] ",
-    "https://packages.cloud.google.com/apt gcsfuse-${CODENAME} main\" ",
-    "| tee /etc/apt/sources.list.d/gcsfuse.list && ",
-    "apt-get update -qq && ",
-    "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq gcsfuse",
-);
+/// The Debian architecture name of a `uname -m` machine gcsfuse publishes a package for.
+fn gcsfuse_arch(machine: &str) -> Option<&'static str> {
+    match machine {
+        "x86_64" | "amd64" => Some("amd64"),
+        "aarch64" | "arm64" => Some("arm64"),
+        _ => None,
+    }
+}
+
+/// The script that installs the pinned gcsfuse release for `arch` and verifies every download
+/// before it is used. Alpine has no gcsfuse package, so there the binaries are extracted from
+/// the release `.deb`; Debian installs the same version through Google's apt repository.
+fn gcsfuse_install_command(alpine: bool, arch: &str) -> String {
+    let package_sha256 = match arch {
+        "arm64" => GCSFUSE_SHA256_ARM64,
+        _ => GCSFUSE_SHA256_AMD64,
+    };
+    gcsfuse_install_script(alpine, arch, package_sha256, GCSFUSE_GOOGLE_KEY_SHA256)
+}
+
+/// [`gcsfuse_install_command`] with the digests to verify against.
+fn gcsfuse_install_script(
+    alpine: bool,
+    arch: &str,
+    package_sha256: &str,
+    key_sha256: &str,
+) -> String {
+    // HTTPS only, redirects included.
+    let curl = "curl --fail --location --silent --show-error --proto '=https' \
+                --proto-redir '=https' --tlsv1.2";
+    let archive = format!("gcsfuse_{GCSFUSE_VERSION}_{arch}.deb");
+    let package = format!("archive='{archive}'\nexpected_sha256='{package_sha256}'");
+    let verify_package = format!(
+        "if ! printf '%s  %s\\n' \"$expected_sha256\" \"$tmp_dir/$archive\" \
+         | sha256sum --check --strict -; then\n    exit {GCSFUSE_CHECKSUM_MISMATCH_EXIT}\nfi"
+    );
+    if alpine {
+        let url = format!(
+            "https://github.com/GoogleCloudPlatform/gcsfuse/releases/download/v{GCSFUSE_VERSION}/{archive}"
+        );
+        return format!(
+            "set -eu
+tmp_dir=\"$(mktemp -d)\"
+target_tmp=\"\"
+cleanup() {{ rm -rf \"$tmp_dir\"; if [ -n \"$target_tmp\" ]; then rm -f \"$target_tmp\"; fi; }}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+apk add --no-cache fuse ca-certificates curl binutils xz coreutils
+{package}
+{curl} --output \"$tmp_dir/$archive\" '{url}'
+{verify_package}
+ar p \"$tmp_dir/$archive\" data.tar.xz > \"$tmp_dir/data.tar.xz\"
+tar -xJOf \"$tmp_dir/data.tar.xz\" ./sbin/mount.gcsfuse > \"$tmp_dir/mount.gcsfuse\"
+install -m 0755 \"$tmp_dir/mount.gcsfuse\" /sbin/mount.gcsfuse
+ln -sf mount.gcsfuse /sbin/mount.fuse.gcsfuse
+target_tmp=\"$(mktemp /usr/bin/.gcsfuse.XXXXXX)\"
+tar -xJOf \"$tmp_dir/data.tar.xz\" ./usr/bin/gcsfuse > \"$target_tmp\"
+chmod 0755 \"$target_tmp\"
+mv -f \"$target_tmp\" /usr/bin/gcsfuse
+target_tmp=\"\""
+        );
+    }
+    format!(
+        "set -eu
+tmp_dir=\"$(mktemp -d /tmp/gcsfuse.XXXXXXXXXX)\"
+trap 'rm -rf \"$tmp_dir\"' EXIT
+trap 'exit 1' HUP INT TERM
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates curl coreutils
+{curl} --output \"$tmp_dir/google.asc\" 'https://packages.cloud.google.com/apt/doc/apt-key.gpg'
+if ! printf '{key_sha256}  %s\\n' \"$tmp_dir/google.asc\" |
+    sha256sum --check --strict -; then
+    exit {GCSFUSE_CHECKSUM_MISMATCH_EXIT}
+fi
+codename=\"$(. /etc/os-release; printf '%s' \"$VERSION_CODENAME\")\"
+install -m 0644 \"$tmp_dir/google.asc\" /usr/share/keyrings/gcsfuse.asc
+printf 'deb [signed-by=/usr/share/keyrings/gcsfuse.asc] %s gcsfuse-%s main\\n' \\
+    'https://packages.cloud.google.com/apt' \"$codename\" > /etc/apt/sources.list.d/gcsfuse.list
+apt-get update -qq
+chmod 0711 \"$tmp_dir\"
+install_gcsfuse() {{
+    DEBIAN_FRONTEND=noninteractive apt-get -o Dir::Cache::archives=\"$tmp_dir\" \\
+        install -y -qq --no-remove --reinstall \"$1\" gcsfuse={GCSFUSE_VERSION}
+}}
+install_gcsfuse --download-only
+{package}
+{verify_package}
+install_gcsfuse --no-download"
+    )
+}
 
 /// Which FUSE tool a bucket mount drives.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -421,10 +501,21 @@ impl BlaxelCloudBucketMountStrategy {
         .await?;
         let alpine = detect.stdout_text().contains("apk");
         let install = match (alpine, tool) {
-            (true, "gcsfuse") => GCSFUSE_INSTALL_ALPINE.to_string(),
+            (_, "gcsfuse") => {
+                let machine = run_shell(session, "uname -m", MOUNT_TIMEOUT_SECS).await?;
+                let arch = gcsfuse_arch(machine.stdout_text().trim()).filter(|_| machine.ok());
+                let Some(arch) = arch else {
+                    return Err(SandboxError::new(
+                        ErrorCode::MountMissingTool,
+                        "gcsfuse installation requires amd64 or arm64; preinstall gcsfuse from a \
+                         verified artifact in the sandbox image",
+                    )
+                    .with_context("tool", "gcsfuse"));
+                };
+                gcsfuse_install_command(alpine, arch)
+            }
             (true, "s3fs") => "apk add --no-cache s3fs-fuse".to_string(),
             (true, other) => format!("apk add --no-cache {}", shell_quote(other)),
-            (false, "gcsfuse") => GCSFUSE_INSTALL_DEBIAN.to_string(),
             (false, other) => format!(
                 "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq {}",
                 shell_quote(other)
@@ -435,6 +526,14 @@ impl BlaxelCloudBucketMountStrategy {
             let result = run_shell(session, &install, INSTALL_TIMEOUT_SECS).await?;
             if result.ok() {
                 return Ok(());
+            }
+            // A download that does not match its pinned digest will not match on a retry.
+            if tool == "gcsfuse" && result.exit_code == GCSFUSE_CHECKSUM_MISMATCH_EXIT {
+                return Err(SandboxError::new(
+                    ErrorCode::MountMissingTool,
+                    "gcsfuse installation checksum verification failed",
+                )
+                .with_context("tool", "gcsfuse"));
             }
             last = Some(result.exit_code);
         }
@@ -1040,6 +1139,36 @@ url=https://s3.eu-west-1.amazonaws.com,endpoint=eu-west-1,ro"
             .mount_command("/mnt", Some("/c"));
         assert!(r2.contains("url=https://acct.r2.cloudflarestorage.com"));
         assert!(r2.contains("sigv4"));
+    }
+
+    /// `test_gcsfuse_installer_uses_published_pin`.
+    #[test]
+    fn the_gcsfuse_installer_uses_the_published_pin() {
+        for (arch, digest) in [
+            ("amd64", GCSFUSE_SHA256_AMD64),
+            ("arm64", GCSFUSE_SHA256_ARM64),
+        ] {
+            for alpine in [true, false] {
+                let command = gcsfuse_install_command(alpine, arch);
+                assert!(command.contains(digest), "{command}");
+                assert!(
+                    !command.contains("releases/latest") && !command.contains("api.github.com")
+                );
+                if alpine {
+                    assert!(command.contains(&format!("/v4.0.0/gcsfuse_4.0.0_{arch}.deb")));
+                    let verify = command.find("sha256sum --check --strict").unwrap();
+                    assert!(verify < command.find("ar p ").unwrap());
+                    assert!(
+                        command.find("/sbin/mount.fuse.gcsfuse").unwrap()
+                            < command.find("mv -f \"$target_tmp\"").unwrap()
+                    );
+                } else {
+                    assert!(command.contains(&format!("gcsfuse_4.0.0_{arch}.deb")));
+                    assert!(!command.contains("/apt/pool/") && !command.contains("github.com"));
+                    assert!(command.contains(GCSFUSE_GOOGLE_KEY_SHA256));
+                }
+            }
+        }
     }
 
     #[test]

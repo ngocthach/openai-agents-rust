@@ -467,6 +467,7 @@ pub fn generation_span(
             model,
             model_config,
             usage: None,
+            tools: None,
         },
         None,
         disabled,
@@ -586,6 +587,28 @@ pub fn set_trace_processors(processors: Vec<Arc<dyn TracingProcessor>>) {
 /// Add a trace processor alongside the default OpenAI exporter.
 pub fn add_trace_processor(processor: Arc<dyn TracingProcessor>) {
     provider().add_processor(processor);
+}
+
+/// A snapshot of the registered trace processors, in registration order. Mirrors
+/// `get_trace_processors`.
+///
+/// Later registration changes do not alter the snapshot; `set_trace_processors(snapshot)`
+/// restores it, but snapshot and restore are not atomic with respect to other registrations, so
+/// coordinate them between traces. A custom provider must opt in by implementing
+/// [`TraceProvider::get_processors`]; otherwise this fails.
+pub fn get_trace_processors() -> crate::Result<Vec<Arc<dyn TracingProcessor>>> {
+    provider().get_processors()
+}
+
+/// Remove every registration of this exact processor instance. Mirrors
+/// `remove_trace_processor`.
+///
+/// A processor that is not registered is ignored by the default provider. Remove processors
+/// between traces: removal does not wait for callbacks already in progress or balance active
+/// traces and spans, and it neither flushes nor shuts the processor down. A custom provider
+/// must opt in by implementing [`TraceProvider::remove_processor`]; otherwise this fails.
+pub fn remove_trace_processor(processor: &Arc<dyn TracingProcessor>) -> crate::Result<()> {
+    provider().remove_processor(processor)
 }
 
 /// Block until buffered traces and spans are exported.

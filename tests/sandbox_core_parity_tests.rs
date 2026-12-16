@@ -63,7 +63,7 @@ fn exposed_ports_cannot_be_combined_with_a_disabled_network() {
 }
 
 #[test]
-fn a_read_only_host_grant_cannot_be_combined_with_a_privileged_mount() {
+fn docker_refuses_a_mount_that_needs_container_privileges() {
     #[derive(Debug)]
     struct SysAdminStrategy;
 
@@ -93,20 +93,26 @@ fn a_read_only_host_grant_cannot_be_combined_with_a_privileged_mount() {
         }
     }
 
-    let manifest = Manifest::new()
-        .with_root("/workspace")
-        .with_entry("data", Entry::mount(Mount::new(Arc::new(SysAdminStrategy))))
-        .with_extra_path_grant(grant("/datasets", "/host/datasets", true));
-    let error = validate_docker_path_grants(&manifest).expect_err("SYS_ADMIN defeats `:ro`");
-    assert_eq!(error.code, ErrorCode::MountConfigInvalid);
-    assert!(error.message.contains("SYS_ADMIN"), "{}", error.message);
-
-    // A writable grant is fine: nothing is being promised that the capability could break.
-    let writable = Manifest::new()
-        .with_root("/workspace")
-        .with_entry("data", Entry::mount(Mount::new(Arc::new(SysAdminStrategy))))
-        .with_extra_path_grant(grant("/datasets", "/host/datasets", false));
-    validate_docker_path_grants(&writable).expect("a writable grant is allowed");
+    // Docker creates containers without mount privileges, so a strategy that needs them could
+    // never work there; it is refused whether or not a host grant sits beside it.
+    for read_only in [None, Some(true), Some(false)] {
+        let mut manifest = Manifest::new()
+            .with_root("/workspace")
+            .with_entry("data", Entry::mount(Mount::new(Arc::new(SysAdminStrategy))));
+        if let Some(read_only) = read_only {
+            manifest =
+                manifest.with_extra_path_grant(grant("/datasets", "/host/datasets", read_only));
+        }
+        let error = validate_docker_path_grants(&manifest).expect_err("privileges are refused");
+        assert_eq!(error.code, ErrorCode::MountConfigInvalid);
+        assert!(
+            error
+                .message
+                .contains("Docker does not support in-container storage mounts"),
+            "{read_only:?}: {}",
+            error.message
+        );
+    }
 }
 
 #[test]

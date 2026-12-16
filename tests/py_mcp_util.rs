@@ -881,10 +881,7 @@ async fn the_default_failure_formatter_hides_the_error_from_the_model() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        message,
-        "An error occurred while running the tool. Please try again."
-    );
+    assert_eq!(message, "An error occurred while running the tool.");
     for secret in SERVER_URL_SECRETS {
         assert!(!message.contains(secret));
     }
@@ -1045,6 +1042,13 @@ async fn structured_content_handling_matches_python() {
         ),
         (false, json!([]), None, ToolOutput::Json(json!([]))),
         (true, json!([]), None, ToolOutput::Json(json!([]))),
+        // Non-ASCII stays readable; a bidirectional override is escaped as Python escapes it.
+        (
+            true,
+            text("ignored"),
+            Some(json!({"city": "Москва 東京", "mark": "a\u{202e}b"})),
+            ToolOutput::Text(r#"{"city":"Москва 東京","mark":"a\u202eb"}"#.into()),
+        ),
     ];
 
     for (index, (use_structured, content, structured, expected)) in cases.into_iter().enumerate() {
@@ -1265,4 +1269,31 @@ async fn an_async_callable_policy_is_awaited() {
             .evaluate(&RunContext::new(()), "{}", "call_async_123")
             .await
     );
+}
+
+/// Python: `test_runner_preserves_falsy_mcp_numeric_and_boolean_results`. A structured result
+/// of zero or false is the tool's answer; an empty string, array or object is not, and the
+/// content blocks are used instead.
+#[tokio::test]
+async fn zero_and_false_structured_results_are_kept() {
+    for (value, expected) in [
+        (json!(0), "0"),
+        (json!(0.0), "0.0"),
+        (json!(false), "false"),
+    ] {
+        let server = structured_server(true, json!([]), Some(value));
+        assert_eq!(
+            invoke(&server, &mcp_tool("test_tool"), "").await.unwrap(),
+            ToolOutput::Text(expected.into()),
+            "{expected}"
+        );
+    }
+    for empty in [json!(""), json!([]), json!({}), Value::Null] {
+        let server = structured_server(true, text("fallback"), Some(empty.clone()));
+        assert_eq!(
+            invoke(&server, &mcp_tool("test_tool"), "").await.unwrap(),
+            ToolOutput::Text("fallback".into()),
+            "{empty}"
+        );
+    }
 }

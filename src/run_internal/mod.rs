@@ -1,6 +1,7 @@
 //! The agent loop. Port of `agents.run_internal`.
 
 pub(crate) mod agent_identity;
+pub(crate) mod caller_input_verdict;
 pub(crate) mod history;
 mod items;
 mod local_tools;
@@ -144,12 +145,14 @@ impl<C> ProcessedResponse<C> {
             mcp_approval_requests: self
                 .mcp_approvals
                 .iter()
-                .map(|(raw, tool)| {
+                .map(|(raw, _tool)| {
+                    // Only the request's label is saved: the hosted tool's configuration can
+                    // carry server URLs, headers and authorization.
                     json!({
                         "request_item": {"raw_item": raw},
-                        "mcp_tool": match tool.as_ref().and_then(HostedMCPTool::server_label) {
-                            Some(label) => json!({"name": label}),
-                            None => json!({}),
+                        "mcp_tool": {
+                            "name": "hosted_mcp",
+                            "server_label": raw.get("server_label").cloned().unwrap_or(Value::Null),
                         },
                     })
                 })
@@ -161,6 +164,11 @@ impl<C> ProcessedResponse<C> {
                 snapshot
                     .mcp_tool_bindings
                     .insert(call.call_id.clone(), binding.clone());
+            }
+            if let Some(digest) = &tool.mcp_approval_digest {
+                snapshot
+                    .mcp_approval_digests
+                    .insert(call.call_id.clone(), digest.clone());
             }
         }
         for call in &self.local_calls {
@@ -307,6 +315,17 @@ struct RunLoop<C: Send + Sync + 'static> {
     /// The final output has cleared its guardrails and end hooks and is being persisted: if the
     /// write fails, no resume can reproduce the result, so the checkpoint is closed to resumes.
     terminal_marker: bool,
+    /// A guarded handoff named a destination with input guardrails that has not yet checked
+    /// its input. Cleared once its first model response succeeds; until then a checkpoint
+    /// cannot be resumed, as a resume could skip the check. Mirrors
+    /// `RunState._handoff_guardrails_pending`.
+    handoff_guardrails_pending: bool,
+    /// A fresh run with input guardrails whose first input has not yet passed them. Until it
+    /// has, a checkpoint cannot be resumed: a resume skips the original input checks. Cleared
+    /// once the blocking checks pass with nothing running in parallel; a parallel batch clears
+    /// it through its admitting verdict (see [`Self::initial_input_unchecked`]). Mirrors
+    /// `RunResultStreaming._initial_input_guardrails_pending`.
+    initial_input_guardrails_pending: bool,
     /// Tool-output stream events held back while the output guardrails could still reject the
     /// turn's output. They are released once the turn resolves to something public and dropped
     /// when the turn fails.
@@ -393,6 +412,8 @@ struct RunLoop<C: Send + Sync + 'static> {
     /// Parallel input guardrails still running through the current turn. Behind a `Mutex` so
     /// the run future stays `Sync` while the batch is parked.
     pending_input_guard: std::sync::Mutex<Option<InputGuardrailFuture>>,
+    /// Where this run's parallel input guardrails stand, for the agents it runs as tools.
+    input_verdict: Option<caller_input_verdict::VerdictReceiver>,
 }
 
 /// Drop calls from a settling batch whose outputs did not survive, together with the reasoning
@@ -770,6 +791,18 @@ fn call_has_tool<C>(
     }
 }
 
+/// Whether a function call routes to a local MCP tool bound to an agent's approval policy.
+fn calls_policy_bound_tool<C>(
+    functions: &HashMap<String, &Arc<FunctionTool<C>>>,
+    raw: &Value,
+) -> bool {
+    serde_json::from_value::<FunctionCall>(raw.clone()).is_ok_and(|fc| {
+        functions
+            .get(&function_lookup_name(&fc))
+            .is_some_and(|tool| tool.mcp_approval_digest.is_some())
+    })
+}
+
 fn function_lookup_name(fc: &FunctionCall) -> String {
     match fc.extra.get("namespace").and_then(Value::as_str) {
         Some(ns) if ns == fc.name => deferred_top_level_key(&fc.name),
@@ -835,15 +868,16 @@ fn apply_patch_fallback_call(v: &Value) -> Result<Value> {
     };
     let mut pseudo = serde_json::Map::new();
     pseudo.insert("type".into(), json!("apply_patch_call"));
-    pseudo.insert(
-        "call_id".into(),
-        v.get("call_id").cloned().unwrap_or(Value::Null),
-    );
     if !function && (parsed.contains_key("operation") || parsed.contains_key("operations")) {
         pseudo.extend(parsed);
     } else {
         pseudo.insert("operation".into(), Value::Object(parsed));
     }
+    // The enclosing call's id wins over any `call_id` the payload carries.
+    pseudo.insert(
+        "call_id".into(),
+        v.get("call_id").cloned().unwrap_or(Value::Null),
+    );
     Ok(ItemHelpers::copy_tool_call_caller(v, Value::Object(pseudo)))
 }
 
@@ -1173,6 +1207,8 @@ pub(crate) async fn run_loop<C: Send + Sync + 'static>(
         pending_write: None,
         recoverable_write: false,
         terminal_marker: false,
+        handoff_guardrails_pending: false,
+        initial_input_guardrails_pending: false,
         deferred_tool_events: Vec::new(),
         recovered_tool_outputs: false,
         withheld_call_ids: Vec::new(),
@@ -1207,6 +1243,7 @@ pub(crate) async fn run_loop<C: Send + Sync + 'static>(
         prefetched_prompt: None,
         prefetched_system_prompt: None,
         pending_input_guard: std::sync::Mutex::new(None),
+        input_verdict: None,
         model_responses: Vec::new(),
         current_turn: 0,
         input_guardrail_results: Vec::new(),
@@ -1266,6 +1303,33 @@ pub(crate) async fn run_loop<C: Send + Sync + 'static>(
     let server_managed = lp.conversation_id.is_some()
         || lp.previous_response_id.is_some()
         || lp.auto_previous_response_id;
+    // A protected run resumes only with the option it was started with, checked before any
+    // other setup so the same state can be retried.
+    if let RunInput::State(state) = &input
+        && state.requires_handoff_input_guardrails
+        && !lp.config.run_handoff_input_guardrails
+    {
+        return Err(AgentsError::handoff_guardrail_config());
+    }
+    // A run can be cancelled before its first turn checks the input, so the flag is set now.
+    lp.initial_input_guardrails_pending = !matches!(&input, RunInput::State(_))
+        && (!lp.config.input_guardrails.is_empty() || !starting_agent.input_guardrails.is_empty());
+    let resumed_server_managed = matches!(&input, RunInput::State(state)
+        if state.conversation_id.is_some()
+            || state.previous_response_id.is_some()
+            || state.auto_previous_response_id);
+    // A server request carries only a delta, so the guard rebuilds the destination's history
+    // from the local run, which a model input filter would no longer match.
+    if lp.config.run_handoff_input_guardrails
+        && lp.config.call_model_input_filter.is_some()
+        && (server_managed || resumed_server_managed)
+    {
+        return Err(AgentsError::user(
+            "run_handoff_input_guardrails cannot be combined with call_model_input_filter and \
+             server-managed conversations. Earlier filtered inputs cannot be reconstructed. Use \
+             client-managed history or omit call_model_input_filter.",
+        ));
+    }
     if lp.session.is_some() && server_managed {
         return Err(AgentsError::user(
             "Session persistence cannot be combined with conversation_id, previous_response_id, or auto_previous_response_id.",
@@ -1356,7 +1420,16 @@ pub(crate) async fn run_loop<C: Send + Sync + 'static>(
         lp.setup_scope = scope::ScopeSnapshot::capture();
         // A resumed run starts from the usage its state carried; the task span reports only what
         // this run added, as Python's task span does.
-        let usage_baseline = lp.ctx.usage();
+        // The run's work runs in its own usage scope, so a parallel sibling agent-tool run
+        // sharing this usage accumulator is not counted in its spans. Every addition happens
+        // inside `run()`, so the scope wraps only that: wrapping the whole run here would move
+        // its large future by value and cost stack at every nested agent tool.
+        let usage_scopes = crate::usage::nested_span_usage_scopes();
+        let task_usage = crate::usage::SpanUsage::start_in(
+            Some(usage_scopes.clone()),
+            lp.ctx.usage_key(),
+            &lp.ctx.usage(),
+        );
         let task_span = if lp.config.include_task_and_turn_spans && !lp.config.tracing_disabled {
             let s = tr::create_span(
                 SpanData::Task {
@@ -1371,9 +1444,10 @@ pub(crate) async fn run_loop<C: Send + Sync + 'static>(
         } else {
             None
         };
+        let run = crate::usage::with_span_usage_scopes(Some(usage_scopes), Box::pin(lp.run()));
         let res = match &task_span {
-            Some(s) => scope::with_span(s.clone(), Box::pin(lp.run())).await,
-            None => Box::pin(lp.run()).await,
+            Some(s) => scope::with_span(s.clone(), Box::pin(run)).await,
+            None => run.await,
         };
         if let Err(e) = &res {
             tr::attach_generic_agent_error(
@@ -1394,26 +1468,7 @@ pub(crate) async fn run_loop<C: Send + Sync + 'static>(
             }
         }
         if let Some(s) = task_span {
-            let total = lp.ctx.usage();
-            let base = &usage_baseline;
-            let delta = |now: u64, then: u64| now.saturating_sub(then);
-            let usage = crate::usage::Usage {
-                requests: delta(total.requests, base.requests),
-                input_tokens: delta(total.input_tokens, base.input_tokens),
-                output_tokens: delta(total.output_tokens, base.output_tokens),
-                total_tokens: delta(total.total_tokens, base.total_tokens),
-                input_tokens_details: crate::usage::InputTokensDetails {
-                    cached_tokens: delta(
-                        total.input_tokens_details.cached_tokens,
-                        base.input_tokens_details.cached_tokens,
-                    ),
-                    cache_write_tokens: delta(
-                        total.input_tokens_details.cache_write_tokens,
-                        base.input_tokens_details.cache_write_tokens,
-                    ),
-                },
-                ..Default::default()
-            };
+            let usage = task_usage.delta(&lp.ctx.usage());
             s.update_data(|d| {
                 if let SpanData::Task { usage: u, .. } = d {
                     // Python's `task_usage_to_span_data`: the turn fields plus the totals.
@@ -1485,6 +1540,12 @@ fn validate_restored_tool_invocations(state: &RunState) -> Result<()> {
         let Some(record) = state.tool_invocations.get(&id.call_id) else {
             return Ok(());
         };
+        // A completed call never runs again, and its history copy may be a handoff filter's
+        // redaction: the execution record is the model response. A serialized snapshot's
+        // completed calls were already matched when it was decoded.
+        if record.completed {
+            return Ok(());
+        }
         // A native call's scope names the tool it resolved to, which the item alone does not
         // carry; the live check re-validates it against the agent's tools on resume.
         let named_native = NATIVE_INVOCATION_TYPES.contains(&id.invocation_type.as_str());
@@ -1816,6 +1877,18 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                  Start a new run with unique agent names; the saved hook ordering is unavailable.",
             ));
         }
+        // An agent whose local MCP approval policy the run used must still have one: its
+        // approvals were never saved, and only the policy asks for them again.
+        let policy_agents = self.mcp_approval_agents();
+        if state
+            .mcp_approval_agents
+            .iter()
+            .any(|key| !policy_agents.contains(key))
+        {
+            return Err(AgentsError::user(
+                "Restore the original local MCP approval policy.",
+            ));
+        }
         let identity = state
             .current_agent_identity
             .as_deref()
@@ -1885,10 +1958,21 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
         let mut approvals = state.approvals.clone();
         if !state.restored_function_approval_keys.is_empty() {
             let ambiguous = agent_identity::ambiguous_identity_keys(&self.starting_agent);
+            let agent_tool_agents = agent_identity::agent_tool_agent_names(&self.starting_agent);
             for key in &state.restored_function_approval_keys {
-                if let Some((owner, _)) = key.split_once('\u{1}')
-                    && ambiguous.contains(owner)
+                let Some((owner, _)) = key.split_once('\u{1}') else {
+                    continue;
+                };
+                // A decision whose owner is gone from the graph has nothing left to decide for.
+                if !owner.is_empty()
+                    && !agent_tool_agents.contains(owner)
+                    && agent_identity::resolve_identity(&self.starting_agent, owner).is_none()
                 {
+                    return Err(AgentsError::user(
+                        "Function approval owner is absent from the restored graph.",
+                    ));
+                }
+                if ambiguous.contains(owner) {
                     approvals.0.remove(key);
                 }
             }
@@ -1902,6 +1986,7 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             crate::run_context::detach_capabilities(approvals, &state.approval_capabilities);
         self.ctx.import_approvals(&approvals);
         self.ctx.import_approval_capabilities(&capabilities);
+        self.ctx.import_mcp_grants(&state.mcp_live_grants);
         self.legacy_name_owner_fallback = state.legacy_name_owner_snapshot;
         self.ctx
             .import_nested_states(&state.nested_agent_tool_states);
@@ -1912,13 +1997,21 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
         self.session_input = state.original_input.clone();
         // The resumed model input starts from the snapshot's input, without calls that never
         // got an output. Port of `normalize_resumed_input`.
-        self.model_prefix = items::drop_orphan_function_calls(state.original_input.clone());
+        self.model_prefix =
+            items::drop_orphan_function_calls_keeping_async(state.original_input.clone());
         self.generated_items = state
             .generated_items
             .iter()
             .filter(|i| !matches!(i.kind, RunItemKind::ToolApproval { .. }))
             .cloned()
             .collect();
+        // Items of an in-memory state keep their occurrence keys: new keys continue after them,
+        // so a new item never shares a key with a resumed one.
+        self.next_occurrence = self
+            .generated_items
+            .iter()
+            .filter_map(|item| item.occurrence.0)
+            .fold(self.next_occurrence, u64::max);
         // After a nested handoff the earlier items are summarized in the input.
         let model_start = state.model_input_start.min(self.generated_items.len());
         if state.nested_history_lineage_unknown {
@@ -2163,6 +2256,7 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
         if let Some((_, call_id)) = output.and_then(tool_invocation::tool_output_identity) {
             self.ctx.mark_invocation_completed(&call_id);
             self.ctx.mark_bound_invocation_completed(&call_id);
+            self.ctx.close_function_call(&call_id);
         }
         if let Some(name) = event {
             self.emit_item(name, &item);
@@ -2353,8 +2447,11 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                     slot.set(self.failure_checkpoint());
                 }
                 self.in_flight = false;
-                // A data-redacted error must not carry the run's payload either.
-                if e.is_data_redacted() {
+                // A data-redacted error must not carry the run's payload either, and neither does
+                // a tool validation failure while tool data is redacted.
+                if e.is_data_redacted()
+                    || (crate::debug::dont_log_tool_data() && e.is_tool_validation_error())
+                {
                     return Err(e);
                 }
                 let details = self.run_details();
@@ -2454,8 +2551,7 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                 if !blocking.is_empty() {
                     let input = self.original_input.clone();
                     let (results, outcome) = self.run_input_guardrails(blocking, input).await;
-                    self.record_input_guardrails(results)?;
-                    outcome?;
+                    self.settle_input_guardrails(results, outcome)?;
                 }
                 self.first_blocking_guardrails_done = true;
             }
@@ -2505,21 +2601,12 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                 )?;
                 self.start_agent_span(&tools, &handoffs);
                 let span = self.agent_span.clone().expect("agent span");
-                let input_results = self.tool_input_guardrail_results.len();
-                let output_results = self.tool_output_guardrail_results.len();
+                // The resumed turn's tool guardrail results stay on the run whatever it does
+                // next: the approved calls ran under them.
                 let step =
                     scope::with_span(span, Box::pin(self.resume_tools(tools, handoffs))).await?;
                 self.resumed_pending_approvals.clear();
                 self.resumed_interruptions.clear();
-                // Python reports the tool guardrail results of a resumed turn only when that
-                // turn ends the run, hands off or interrupts again; a resumed turn that runs
-                // the model again leaves them out (`resolve_interrupted_turn` + run loop).
-                // A retry of a failed turn keeps them: the failed attempt's results already
-                // stand in the state.
-                if matches!(step, NextStep::RunAgain) && !self.recovered_tool_outputs {
-                    self.tool_input_guardrail_results.truncate(input_results);
-                    self.tool_output_guardrail_results.truncate(output_results);
-                }
                 step
             } else {
                 if let Some(max) = self.max_turns
@@ -2561,23 +2648,22 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                         false,
                     );
                     turn_span.start();
-                    let before = self.ctx.usage();
+                    let turn_usage =
+                        crate::usage::SpanUsage::start(self.ctx.usage_key(), &self.ctx.usage());
                     let res = scope::with_span(
                         turn_span.clone(),
                         Box::pin(self.run_turn(tools, handoffs)),
                     )
                     .await;
-                    let after = self.ctx.usage();
+                    let turn = turn_usage.delta(&self.ctx.usage());
                     turn_span.update_data(|d| {
                         if let SpanData::Turn { usage, .. } = d {
                             // Python's `turn_usage_to_span_data`: per-turn deltas only.
                             *usage = Some(json!({
-                                "input_tokens": after.input_tokens - before.input_tokens,
-                                "output_tokens": after.output_tokens - before.output_tokens,
-                                "cached_input_tokens": after.input_tokens_details.cached_tokens
-                                    - before.input_tokens_details.cached_tokens,
-                                "cache_write_input_tokens": after.input_tokens_details.cache_write_tokens
-                                    - before.input_tokens_details.cache_write_tokens,
+                                "input_tokens": turn.input_tokens,
+                                "output_tokens": turn.output_tokens,
+                                "cached_input_tokens": turn.input_tokens_details.cached_tokens,
+                                "cache_write_input_tokens": turn.input_tokens_details.cache_write_tokens,
                             }));
                         }
                     });
@@ -2588,9 +2674,11 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                 }
             };
 
-            // A streamed run keeps a parallel input guardrail running across turns, as Python's
-            // streamed loop does, and settles it at the next terminal point.
-            if !(self.sink.is_some() && matches!(step, NextStep::RunAgain))
+            // A parallel input guardrail still running settles before another turn starts, so no
+            // model call follows input it may reject. A streamed run whose turns are used up
+            // leaves it running into the max-turns handling, as Python's streamed loop does.
+            let turns_left = self.max_turns.is_none_or(|max| self.current_turn < max);
+            if !(self.sink.is_some() && matches!(step, NextStep::RunAgain) && !turns_left)
                 && let Err(e) = self.settle_pending_input_guard().await
             {
                 // The handoff ran its callbacks and tools for a request the guardrail then
@@ -2605,6 +2693,26 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             self.unproven_commit = false;
             if !matches!(step, NextStep::FinalOutput(_)) {
                 self.release_tool_events();
+            }
+            // A detached resume cannot write, but its resolved turn replaces the parked batch
+            // in the standing held record, as the handoff filters left it, so the reattach
+            // settles the filtered call with its output. A turn the filters emptied keeps the
+            // record as it was: it still names the session and the response to settle. Port of
+            // `persist_resumed_turn`'s `extend_held_session_write` without a session.
+            if turn_resumed
+                && !matches!(step, NextStep::Interruption(_))
+                && self.session.is_none()
+                && self
+                    .pending_write
+                    .as_ref()
+                    .is_some_and(session_write::is_held)
+                && !items_to_input(
+                    &self.generated_items
+                        [self.session_saved_items.min(self.generated_items.len())..],
+                )
+                .is_empty()
+            {
+                self.register_held_write();
             }
             match step {
                 NextStep::FinalOutput(output) => {
@@ -2736,10 +2844,15 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                 match self.run_final_output_guardrails(&agent, &output).await {
                     Ok(None) => {}
                     Ok(Some((tripped, _))) => {
-                        return Err(AgentsError::OutputGuardrailTripwireTriggered {
+                        let error = AgentsError::OutputGuardrailTripwireTriggered {
                             guardrail_result: Box::new(tripped),
                             run_data: None,
-                        });
+                        };
+                        self.note_failure(
+                            crate::result::StreamFailureStage::OutputGuardrail,
+                            &error,
+                        );
+                        return Err(error);
                     }
                     Err(e) => {
                         // A crashing guardrail does not withdraw the handler output.
@@ -2890,7 +3003,9 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
         if let Some(tripped) = tripped {
             return Ok(Some((tripped, batch_start)));
         }
-        outcome?;
+        outcome.inspect_err(|e| {
+            self.note_failure(crate::result::StreamFailureStage::OutputGuardrail, e)
+        })?;
         Ok(None)
     }
 
@@ -2950,7 +3065,9 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
         match self.run_final_output_guardrails(&agent, &output).await {
             Ok(None) => self.release_tool_events(),
             Ok(Some((tripped, batch_start))) => {
-                return Err(self.block_output(&agent, tripped, batch_start).await?);
+                let error = self.block_output(&agent, tripped, batch_start).await?;
+                self.note_failure(crate::result::StreamFailureStage::OutputGuardrail, &error);
+                return Err(error);
             }
             Err(e) if self.recovered_tool_outputs => {
                 // The accepted execution stays private and retryable until the guardrails
@@ -3155,6 +3272,8 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             usage: self.ctx.usage(),
             approvals: self.ctx.export_approvals(),
             approval_capabilities: self.ctx.export_approval_capabilities(),
+            mcp_live_grants: self.ctx.export_mcp_grants(),
+            mcp_approval_agents: self.mcp_approval_agents(),
             agent_owner_names: agent_identity::names_by_identity_key(&self.starting_agent),
             ambiguous_agent_owners: agent_identity::ambiguous_identity_keys(&self.starting_agent),
             restored_function_approval_keys: Default::default(),
@@ -3194,7 +3313,10 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             // snapshot this loop builds is always resumable.
             terminal_unrecoverable: self.accepted_response_unprocessed
                 || self.terminal_marker
-                || self.unproven_commit,
+                || self.unproven_commit
+                || self.handoff_guardrails_pending
+                || self.initial_input_unchecked(),
+            requires_handoff_input_guardrails: self.config.run_handoff_input_guardrails,
             pending_session_write: self.pending_write.clone(),
             withheld_output_call_ids: Vec::new(),
             tool_invocations: {
@@ -3633,6 +3755,9 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                 None => {
                     let indexes: HashSet<usize> = (0..history_len).collect();
                     let mut prepared = history;
+                    if settings.limit == Some(history_len) {
+                        omit_boundary_assistant_message_ids(&mut prepared);
+                    }
                     prepared.extend(new_input.clone());
                     // With a limit set, outputs whose call the limit cut off go too, so the
                     // model is never sent a half of a pair.
@@ -3712,6 +3837,7 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             prepared,
             Some(&history_indexes),
             output_pruning.as_ref(),
+            true,
         );
         self.model_prefix = items::deduplicate_input_items_preferring_latest(pruned);
         self.session_input = appended;
@@ -3730,7 +3856,15 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
         }
     }
 
-    fn resolve_settings(&mut self, agent: &Agent<C>, model: &Arc<dyn Model>) -> ModelSettings {
+    /// The settings of the agent's next model request. `prompt` and `has_tools` describe the
+    /// request, so the model can drop defaults it would conflict with.
+    fn resolve_settings(
+        &mut self,
+        agent: &Agent<C>,
+        model: &Arc<dyn Model>,
+        prompt: Option<&crate::prompts::Prompt>,
+        has_tools: bool,
+    ) -> ModelSettings {
         let base = if agent.model_settings_explicit {
             agent.model_settings.clone()
         } else {
@@ -3756,6 +3890,35 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             defaults.resolve(Some(&agent.model_settings))
         };
         let mut s = base.resolve(self.config.model_settings.as_ref());
+        // The fields the SDK filled in from defaults, as opposed to ones a caller set: only the
+        // model may drop them. Port of `_implicit_request_fields` and its filtering.
+        let field = |settings: &ModelSettings, name: &str| match name {
+            "reasoning" => settings.reasoning.as_ref().map(|r| json!(r)),
+            _ => settings.verbosity.as_ref().map(|v| json!(v)),
+        };
+        let overrides = self.config.model_settings.as_ref();
+        let implicit: Vec<&'static str> = crate::models::default_models::IMPLICIT_SETTING_FIELDS
+            .into_iter()
+            .filter(|name| {
+                if !agent.model_settings_explicit {
+                    field(&agent.model_settings, name).is_none()
+                } else {
+                    agent.model_settings_from_defaults
+                        && field(&agent.model_settings, name)
+                            == field(&agent.implicit_model_settings, name)
+                }
+            })
+            .filter(|name| overrides.is_none_or(|o| field(o, name).is_none()))
+            .filter(|name| field(&s, name).is_some())
+            .collect();
+        if !implicit.is_empty() {
+            let context = crate::models::RequestSettingsContext {
+                prompt,
+                has_tools,
+                implicit_fields: &implicit,
+            };
+            s = model.request_settings(s, &context);
+        }
         if agent.reset_tool_choice && self.tools_used.has_used(agent) {
             s.tool_choice = None;
         }
@@ -3800,7 +3963,8 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
         } else {
             // A resumed input whose unanswered calls the model input leaves out.
             self.original_input = process(agent, std::mem::take(&mut self.original_input));
-            self.model_prefix = items::drop_orphan_function_calls(self.original_input.clone());
+            self.model_prefix =
+                items::drop_orphan_function_calls_keeping_async(self.original_input.clone());
         }
     }
 
@@ -3813,6 +3977,14 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             // occurrence, and by content fingerprint, not by an index cursor, so a retry or a
             // resumed state cannot resend or skip an item.
             let prefix = self.model_prefix.clone();
+            // Only a chain this run starts fresh can show the guard of a later handoff all of
+            // its history; a resumed tracker already sent its initial input.
+            let fresh = self.config.run_handoff_input_guardrails
+                && self.auto_previous_response_id
+                && self.conversation_id.is_none()
+                && self.previous_response_id.is_none()
+                && !self.is_resumed;
+            self.server_conversation.track_handoff_input(&prefix, fresh);
             let mut input = self.server_conversation.take_initial_input(&prefix);
             let mut prepared: Vec<(InputItem, Option<String>)> =
                 input.iter().map(|i| (i.clone(), None)).collect();
@@ -3837,14 +4009,96 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             input.extend(items::drop_orphan_function_calls(generated));
             input
         } else {
-            let mut input = self.model_prefix.clone();
-            let generated: Vec<InputItem> = items_to_input(&self.model_items)
-                .into_iter()
-                .map(|i| strip_reasoning_id(i, policy))
-                .collect();
-            input.extend(items::drop_orphan_function_calls(generated));
-            input
+            self.local_model_input()
         }
+    }
+
+    /// The destination's whole input from the local run: the original input and every item
+    /// this run generated, as a client-managed request would carry it.
+    fn local_model_input(&self) -> Vec<InputItem> {
+        let policy = self.reasoning_item_id_policy;
+        let mut input = self.model_prefix.clone();
+        let generated: Vec<InputItem> = items_to_input(&self.model_items)
+            .into_iter()
+            .map(|i| strip_reasoning_id(i, policy))
+            .collect();
+        input.extend(items::drop_orphan_function_calls(generated));
+        input
+    }
+
+    /// Whether the guard of a handoff can see everything the model will. Port of
+    /// `_prepare_request_input`'s checks: a request override can supply a different conversation
+    /// or replace the input, and an item reference names content held on the server. In a
+    /// server-managed run any of these, a deduplication that dropped a different version of an
+    /// item, or a chain that did not start fresh in this run, leaves the server history unknown
+    /// for every later handoff.
+    fn check_handoff_history(
+        &mut self,
+        undeduplicated: &[InputItem],
+        prepared: &[InputItem],
+        settings: &ModelSettings,
+    ) -> Result<()> {
+        let server_managed = self.server_managed();
+        if !server_managed && !self.handoff_guardrails_pending {
+            return Ok(());
+        }
+        const HISTORY_KEYS: [&str; 4] =
+            ["conversation", "previous_response_id", "input", "messages"];
+        let overrides_history = |body: Option<&serde_json::Map<String, Value>>| {
+            body.is_some_and(|body| HISTORY_KEYS.iter().any(|key| body.contains_key(*key)))
+        };
+        let extra_args = settings.extra_args.as_ref();
+        let mut opaque = overrides_history(extra_args)
+            || overrides_history(settings.extra_body.as_ref())
+            || overrides_history(
+                extra_args
+                    .and_then(|args| args.get("extra_body"))
+                    .and_then(Value::as_object),
+            );
+        opaque = opaque
+            || prepared.iter().any(|item| {
+                let item = &item.0;
+                match item.get("type") {
+                    Some(Value::String(kind)) => kind == "item_reference",
+                    None => item.get("id").is_some() && item.get("role").is_none(),
+                    Some(_) => false,
+                }
+            });
+        if server_managed {
+            let dropped_a_version = prepared.len() != undeduplicated.len()
+                && undeduplicated.iter().any(|item| !prepared.contains(item));
+            if opaque || dropped_a_version {
+                self.server_conversation.forget_handoff_input();
+            }
+            opaque = !self.server_conversation.handoff_input_known();
+        }
+        if self.handoff_guardrails_pending && opaque {
+            return Err(AgentsError::user(
+                "Cannot check the full input history for this handoff. Use local history or \
+                 start a fresh auto_previous_response_id run without server references or input \
+                 overrides.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Run the handoff destination's own input guardrails, all blocking, on the input its first
+    /// model call is about to send. A server request carries only a delta, so a server-managed
+    /// run checks the whole local history instead.
+    async fn check_handoff_input(
+        &mut self,
+        agent: &Arc<Agent<C>>,
+        input: &[InputItem],
+    ) -> Result<()> {
+        let guard_input = if self.server_managed() {
+            self.local_model_input()
+        } else {
+            input.to_vec()
+        };
+        let (results, outcome) = self
+            .run_input_guardrails(agent.input_guardrails.clone(), guard_input)
+            .await;
+        self.settle_input_guardrails(results, outcome)
     }
 
     /// Run the input guardrails concurrently. See [`race_input_guardrails`].
@@ -3865,6 +4119,17 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
 
     /// Await the parallel input guardrails left running through the turn. A trip or an error from
     /// them ends the run before the turn's output is used.
+    /// Whether the run's first input may still be rejected by an input guardrail: it has
+    /// guardrails and they have not all admitted it yet. Python tracks this for streamed runs,
+    /// the only fresh runs it can checkpoint; a Rust [`RunCheckpoint`](crate::run::RunCheckpoint)
+    /// can also hold a failed non-streamed run, whose dropped parallel check is just as unproven.
+    fn initial_input_unchecked(&self) -> bool {
+        self.initial_input_guardrails_pending
+            && !self.input_verdict.as_ref().is_some_and(|verdict| {
+                matches!(*verdict.borrow(), caller_input_verdict::Verdict::Admitted)
+            })
+    }
+
     async fn settle_pending_input_guard(&mut self) -> Result<()> {
         let Some(guard) = self
             .pending_input_guard
@@ -3875,8 +4140,7 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             return Ok(());
         };
         let (results, outcome) = guard.await;
-        self.record_input_guardrails(results)?;
-        outcome
+        self.settle_input_guardrails(results, outcome)
     }
 
     /// End a turn whose model could not be resolved (for example a provider without an API key).
@@ -3910,10 +4174,30 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             futures::FutureExt::now_or_never(&mut guard)
         };
         if let Some((results, outcome)) = settled {
-            self.record_input_guardrails(results)?;
-            outcome?;
+            self.settle_input_guardrails(results, outcome)?;
         }
         Err(error)
+    }
+
+    /// Record a settled batch of input guardrails and return its verdict: a tripwire first, then
+    /// an error a guardrail raised. A failure is noted as the input guardrails' own.
+    fn settle_input_guardrails(
+        &mut self,
+        results: Vec<InputGuardrailResult>,
+        outcome: Result<()>,
+    ) -> Result<()> {
+        let settled = self.record_input_guardrails(results).and(outcome);
+        if let Err(e) = &settled {
+            self.note_failure(crate::result::StreamFailureStage::InputGuardrail, e);
+        }
+        settled
+    }
+
+    /// Tell a streamed run's consumer which stage raised `error`, if the run ends with it.
+    fn note_failure(&self, stage: crate::result::StreamFailureStage, error: &AgentsError) {
+        if let Some(sink) = &self.sink {
+            sink.control.record_failure(stage, error);
+        }
     }
 
     fn record_input_guardrails(&mut self, results: Vec<InputGuardrailResult>) -> Result<()> {
@@ -4050,14 +4334,22 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
         } else {
             (Vec::new(), Vec::new())
         };
+        if first_turn {
+            // Input preparation can change the configured checks before the first turn.
+            self.initial_input_guardrails_pending = !blocking.is_empty() || !parallel.is_empty();
+        }
         let already_ran = first_turn && std::mem::take(&mut self.first_blocking_guardrails_done);
         if !blocking.is_empty() && !already_ran {
             let (results, outcome) = self
                 .run_input_guardrails(blocking, guardrail_input.clone().unwrap_or_default())
                 .await;
-            self.record_input_guardrails(results)?;
-            outcome?;
+            self.settle_input_guardrails(results, outcome)?;
         }
+        if first_turn && parallel.is_empty() {
+            self.initial_input_guardrails_pending = false;
+        }
+        // Run as a tool, this agent checked its own input; its model waits for the caller's.
+        caller_input_verdict::wait_for_caller_verdict().await?;
 
         // Python's `admit_pending_input` writes admitted input to the session before the model call,
         // so a failed request still leaves it there. Server-managed runs keep no local session copy.
@@ -4133,9 +4425,17 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
         if !self.models_used.iter().any(|m| Arc::ptr_eq(m, &model)) {
             self.models_used.push(model.clone());
         }
-        let settings = self.resolve_settings(&agent, &model);
+        let has_tools = !tools.is_empty() || !handoffs.is_empty();
+        let settings = self.resolve_settings(&agent, &model, prompt.as_ref(), has_tools);
         self.last_store = settings.store;
+        let undeduplicated = self
+            .config
+            .run_handoff_input_guardrails
+            .then(|| input.clone());
         input = items::deduplicate_input_items_preferring_latest(input);
+        if let Some(undeduplicated) = undeduplicated {
+            self.check_handoff_history(&undeduplicated, &input, &settings)?;
+        }
         // Hooks and tools see exactly what the model is about to see.
         self.ctx.set_turn_input(input.clone());
         let sent_input = input.clone();
@@ -4220,6 +4520,9 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             },
         )
         .await?;
+        if self.handoff_guardrails_pending {
+            self.check_handoff_input(&agent, &input).await?;
+        }
 
         // Every model call of this run runs under the run's owner id, so a model that keeps
         // per-run state can tell this run's calls from another's. Port of
@@ -4232,22 +4535,38 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
         let response = if parallel.is_empty() {
             Box::pin(crate::models::run_context::model_run_context(
                 owner,
-                model_call::call_model(&model, request, self.sink.as_ref(), replay_unsafe_request),
+                model_call::call_model(
+                    &model,
+                    request,
+                    self.sink.as_ref(),
+                    replay_unsafe_request,
+                    &self.ctx,
+                ),
             ))
-            .await?
+            .await
+            .inspect_err(|e| self.note_failure(crate::result::StreamFailureStage::Model, e))?
         } else {
             // A guardrail left running by an earlier streamed turn settles before a new batch.
             self.settle_pending_input_guard().await?;
             let g_input = guardrail_input.clone().unwrap_or_default();
             // Python races the guardrail with the model call. A guardrail still running when the
             // model answers keeps running through the rest of the turn, and is settled at its end.
-            let mut guard: InputGuardrailFuture = Box::pin(race_input_guardrails(
+            // The guardrails publish their verdict for the agents this run calls as tools.
+            let (verdict, verdict_rx) =
+                tokio::sync::watch::channel(caller_input_verdict::Verdict::Pending);
+            self.input_verdict = Some(verdict_rx);
+            let batch = race_input_guardrails(
                 parallel,
                 self.ctx.clone(),
                 agent.clone(),
                 g_input,
                 self.agent_span.clone(),
-            ));
+            );
+            let mut guard: InputGuardrailFuture = Box::pin(async move {
+                let (results, outcome) = batch.await;
+                verdict.send_replace(caller_input_verdict::Verdict::of(&results, &outcome));
+                (results, outcome)
+            });
             let streamed = self.sink.is_some();
             let (mut guard_done, model_result, mut keep_guard) = {
                 let mut model_fut = Box::pin(crate::models::run_context::model_run_context(
@@ -4257,6 +4576,7 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                         request,
                         self.sink.as_ref(),
                         replay_unsafe_request,
+                        &self.ctx,
                     ),
                 ));
                 // Poll the guardrail first, as Python starts its task before the model call: a
@@ -4300,15 +4620,25 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                 *self.pending_input_guard.get_mut().expect("guard slot") = Some(guard);
             }
             if let Some((results, outcome)) = guard_done {
-                self.record_input_guardrails(results)?;
-                outcome?;
+                self.settle_input_guardrails(results, outcome)?;
             }
-            model_result.expect("model result")?
+            model_result
+                .expect("model result")
+                .inspect_err(|e| self.note_failure(crate::result::StreamFailureStage::Model, e))?
         };
+        // The destination passed its check and answered: a resume no longer needs it.
+        self.handoff_guardrails_pending = false;
         self.ctx.add_usage(&response.usage);
         // A response that reuses a call id for another invocation is rejected before the
         // response counts as delivered: `on_llm_end` does not run for it.
         if let Err(e) = self.validate_response_invocations(&tools, &handoffs, &response) {
+            // The turn that received the conflicting call is marked; the agent span is not.
+            if let Some(span) = crate::tracing::scope::current_span()
+                && matches!(span.data(), SpanData::Turn { .. })
+                && span.error().is_none()
+            {
+                span.set_error("Invalid tool call", Some(json!({})));
+            }
             // The server already produced this response, so a retry must not ask for it again.
             if self.server_managed() {
                 self.accepted_response_unprocessed = true;
@@ -4631,6 +4961,42 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             .and_then(|p| p.mcp_tool_bindings.get(call_id))
     }
 
+    /// Identity keys of the agents of the run's graph that use a local MCP approval policy:
+    /// their own, or a function tool bound to one. Port of `_uses_local_mcp_approval`.
+    fn mcp_approval_agents(&self) -> Vec<String> {
+        #[cfg(feature = "mcp")]
+        {
+            agent_identity::build_agent_identity_map(&self.starting_agent)
+                .into_iter()
+                .filter(|(_, agent)| {
+                    !matches!(
+                        agent.mcp_config.tool_needs_approval,
+                        crate::mcp::MCPToolApprovalPolicy::Never
+                    ) || agent.tools.iter().any(|tool| {
+                        tool.as_function()
+                            .is_some_and(|f| f.mcp_approval_digest.is_some())
+                    })
+                })
+                .map(|(key, _)| key)
+                .collect()
+        }
+        #[cfg(not(feature = "mcp"))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Whether `tool` is bound to the same approval policy and definition as the call
+    /// `call_id` was made with: a policy added or removed since, or another definition, is a
+    /// different recipient.
+    fn same_mcp_approval_digest(&self, call_id: &str, tool: &FunctionTool<C>) -> bool {
+        let original = self
+            .last_processed_response
+            .as_ref()
+            .and_then(|p| p.mcp_approval_digests.get(call_id));
+        original == tool.mcp_approval_digest.as_ref()
+    }
+
     /// Re-process the last model response after approvals were resolved.
     async fn resume_tools(
         &mut self,
@@ -4915,6 +5281,8 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
         // One response must never schedule the same tool call twice. Port of
         // `_dedupe_processed_response_invocations` / `_dedupe_tool_call_items`.
         let mut seen_invocations: HashSet<(String, String)> = HashSet::new();
+        // Function calls this response opened; an exact duplicate in it is dropped below.
+        let mut opened_calls: HashSet<String> = HashSet::new();
         let history = if append {
             completed_history_identities(&self.generated_items, &self.tool_invocations, tools)?
         } else {
@@ -5016,6 +5384,7 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                     processed.has_tool_activity = true;
                     continue;
                 }
+                let open_id = id.call_id.clone();
                 match self.tool_invocations.get(&id.call_id) {
                     Some(record)
                         if record.invocation_type != id.invocation_type
@@ -5040,6 +5409,17 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                                 completed: false,
                             },
                         );
+                    }
+                }
+                // Checked for every function call, a missing tool's included: its not-found
+                // output would complete the call id too.
+                if append && out_type == "function_call" && opened_calls.insert(open_id.clone()) {
+                    let mcp_policy =
+                        role.is_none() && calls_policy_bound_tool(&function_map, &raw_out);
+                    if !self.ctx.open_function_call(&open_id, mcp_policy) {
+                        return Err(AgentsError::user(
+                            "Local MCP approvals require a fresh tool call ID.",
+                        ));
                     }
                 }
             }
@@ -5226,9 +5606,11 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                                             o.r#type == crate::tool::ToolOriginType::Mcp
                                         })
                                     });
-                                if approved != Some(false)
-                                    && (missing || original != t.mcp_tool_binding.as_ref())
-                                {
+                                let changed = missing
+                                    || original != t.mcp_tool_binding.as_ref()
+                                    || (original.is_some()
+                                        && !self.same_mcp_approval_digest(&fc.call_id, t));
+                                if approved != Some(false) && changed {
                                     return Err(AgentsError::user(
                                         "Cannot resume a local MCP tool call with a missing or \
                                          different recipient binding. Restore the original MCP \
@@ -5238,9 +5620,7 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                                 }
                                 // A rejected call whose recipient changed still answers with
                                 // the rejection taken on the original tool's capability.
-                                if approved == Some(false)
-                                    && (missing || original != t.mcp_tool_binding.as_ref())
-                                {
+                                if approved == Some(false) && changed {
                                     let mut replaced = FunctionTool::clone(&call_tool);
                                     replaced.resumes_registered_capability = true;
                                     call_tool = Arc::new(replaced);
@@ -6001,6 +6381,11 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                         .mcp_tool_bindings
                         .insert(pending.call_id().to_string(), binding.clone());
                 }
+                if let Some(digest) = previous.mcp_approval_digests.get(pending.call_id()) {
+                    snapshot
+                        .mcp_approval_digests
+                        .insert(pending.call_id().to_string(), digest.clone());
+                }
             }
         }
         self.last_processed_response = Some(snapshot);
@@ -6039,11 +6424,9 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                 unbound_approvals: &self.unbound_approvals,
                 pending_approvals: &self.resumed_pending_approvals,
             };
-            let mut batch = Box::pin(local_tools::run_tool_batch(
-                &env,
-                functions,
-                local_calls,
-                &error_selected,
+            let mut batch = Box::pin(caller_input_verdict::with_caller_verdict(
+                self.input_verdict.clone(),
+                local_tools::run_tool_batch(&env, functions, local_calls, &error_selected),
             ));
             loop {
                 let Some(pending) = guard.as_mut() else {
@@ -6070,8 +6453,7 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             // The guardrail rejected the turn's input while its tools ran: they are cancelled
             // and the verdict is the error.
             let (results, outcome) = guard_batch.take().expect("verdict");
-            self.record_input_guardrails(results)?;
-            outcome?;
+            self.settle_input_guardrails(results, outcome)?;
             return Err(AgentsError::model_behavior(
                 "The input guardrail ended the turn.",
             ));
@@ -6145,6 +6527,7 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                         interruptions: Vec::new(),
                     });
                 }
+                tools::ToolOutcome::NestedInterruptions(items) => interruptions.extend(items),
                 tools::ToolOutcome::Interruptions(items) => {
                     for it in &items {
                         let ri = RunItem::new(
@@ -6682,6 +7065,11 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             },
         );
         self.push_item(output_item, Some(RunItemStreamEventName::HandoffOccured));
+        // Set before the transfer hooks and filters run, so no checkpoint taken from here on
+        // lets a resume skip the destination's check.
+        if self.config.run_handoff_input_guardrails && !new_agent.input_guardrails.is_empty() {
+            self.handoff_guardrails_pending = true;
+        }
 
         // Python calls the source agent's own hooks with `agent=new_agent, source=agent`.
         join_hook_results(
@@ -6827,6 +7215,31 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
     }
 }
 
+/// A limited history window can start partway through a response, after the reasoning item its
+/// assistant messages were produced with. Those leading messages are replayed by value (without
+/// their `msg_` ids), since the provider rejects a message id whose reasoning is missing.
+fn omit_boundary_assistant_message_ids(history: &mut [InputItem]) {
+    for item in history {
+        let Value::Object(m) = &mut item.0 else {
+            continue;
+        };
+        let role = m.get("role").and_then(Value::as_str);
+        if m.get("type").and_then(Value::as_str) == Some("reasoning")
+            || matches!(role, Some("user" | "developer" | "system"))
+        {
+            break;
+        }
+        if m.get("type").and_then(Value::as_str) == Some("message")
+            && role == Some("assistant")
+            && m.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.starts_with("msg_"))
+        {
+            m.remove("id");
+        }
+    }
+}
+
 /// The outcome of an input-guardrail batch: the completed results and the error that stopped it.
 type InputGuardrailBatch = (Vec<InputGuardrailResult>, Result<()>);
 
@@ -6848,7 +7261,7 @@ pub(crate) async fn race_input_guardrails<C: Send + Sync + 'static>(
     // after the turn (a streamed run's pending guard) has no active scope to inherit it from.
     parent: Option<Span>,
 ) -> (Vec<InputGuardrailResult>, Result<()>) {
-    let mut running: FuturesUnordered<_> = guardrails
+    let running: FuturesUnordered<_> = guardrails
         .into_iter()
         .enumerate()
         .map(|(index, g)| {
@@ -6866,7 +7279,9 @@ pub(crate) async fn race_input_guardrails<C: Send + Sync + 'static>(
                     false,
                 );
                 span.start();
-                let r = g.run(ctx, agent, input).await;
+                // A validator agent the guardrail runs as a tool must not wait for this verdict.
+                let r =
+                    caller_input_verdict::with_caller_verdict(None, g.run(ctx, agent, input)).await;
                 if let Ok(res) = &r {
                     let tripped = res.output.tripwire_triggered;
                     span.update_data(|d| {
@@ -6880,19 +7295,42 @@ pub(crate) async fn race_input_guardrails<C: Send + Sync + 'static>(
             }
         })
         .collect();
+    collect_until_stopped(running, |r: &InputGuardrailResult| {
+        r.output.tripwire_triggered
+    })
+    .await
+}
+
+/// Collect guardrail results in completion order until one trips or fails. Siblings that
+/// finished in the same poll as the stopping one are still reported, since they completed
+/// before the run reacted; the guardrails still running are dropped (cancelled).
+async fn collect_until_stopped<F, R>(
+    mut running: FuturesUnordered<F>,
+    tripped: impl Fn(&R) -> bool,
+) -> (Vec<R>, Result<()>)
+where
+    F: std::future::Future<Output = (usize, Result<R>)>,
+{
     let mut completed = Vec::new();
     while !running.is_empty() {
+        let mut stop: Option<Result<()>> = None;
         for (_, outcome) in ordered_batch(drain_ready(&mut running).await) {
             match outcome {
                 Ok(result) => {
-                    let tripped = result.output.tripwire_triggered;
+                    if tripped(&result) && stop.is_none() {
+                        stop = Some(Ok(()));
+                    }
                     completed.push(result);
-                    if tripped {
-                        return (completed, Ok(()));
+                }
+                Err(error) => {
+                    if stop.is_none() {
+                        stop = Some(Err(error));
                     }
                 }
-                Err(error) => return (completed, Err(error)),
             }
+        }
+        if let Some(stop) = stop {
+            return (completed, stop);
         }
     }
     (completed, Ok(()))
@@ -6932,7 +7370,7 @@ pub(crate) async fn race_output_guardrails<C: Send + Sync + 'static>(
     // The agent span the guardrail spans belong to; see `race_input_guardrails`.
     parent: Option<Span>,
 ) -> (Vec<OutputGuardrailResult>, Result<()>) {
-    let mut running: FuturesUnordered<_> = guardrails
+    let running: FuturesUnordered<_> = guardrails
         .into_iter()
         .enumerate()
         .map(|(index, g)| {
@@ -6964,22 +7402,10 @@ pub(crate) async fn race_output_guardrails<C: Send + Sync + 'static>(
             }
         })
         .collect();
-    let mut completed = Vec::new();
-    while !running.is_empty() {
-        for (_, outcome) in ordered_batch(drain_ready(&mut running).await) {
-            match outcome {
-                Ok(result) => {
-                    let tripped = result.output.tripwire_triggered;
-                    completed.push(result);
-                    if tripped {
-                        return (completed, Ok(()));
-                    }
-                }
-                Err(error) => return (completed, Err(error)),
-            }
-        }
-    }
-    (completed, Ok(()))
+    collect_until_stopped(running, |r: &OutputGuardrailResult| {
+        r.output.tripwire_triggered
+    })
+    .await
 }
 
 /// Run the run-level and the agent-level hook of one lifecycle event together, as Python's

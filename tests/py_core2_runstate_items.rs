@@ -139,7 +139,7 @@ fn preserves_usage_data() {
     assert_eq!(serialized["$schemaVersion"], json!(CURRENT_SCHEMA_VERSION));
     assert_eq!(
         serialized["context"]["usage"]["input_tokens_details"],
-        json!([{"cached_tokens": 3, "cache_write_tokens": 7}])
+        json!([{"cached_tokens": 3, "cache_write_tokens": 7, "cache_write_tokens_details": null}])
     );
     let restored = roundtrip(&state);
     assert_eq!(restored.usage.requests, 5);
@@ -691,8 +691,10 @@ fn serialize_tool_action_groups() {
             apply_patch_actions: vec![run("apply_patch_tool", call("patch-call"))],
             handoffs: vec![run("handoff_tool", call("handoff-call"))],
             mcp_approval_requests: vec![json!({
-                "request_item": {"raw_item": {"type": "mcp_approval_request"}},
-                "mcp_tool": {"name": "mcp_tool"},
+                "request_item": {"raw_item": {
+                    "type": "mcp_approval_request", "server_label": "test_server",
+                }},
+                "mcp_tool": {"name": "hosted_mcp", "server_label": "test_server"},
             })],
             ..Default::default()
         },
@@ -736,8 +738,8 @@ fn serialize_tool_action_groups() {
         json!("handoff_tool")
     );
     assert_eq!(
-        processed["mcp_approval_requests"][0]["mcp_tool"]["name"],
-        json!("mcp_tool")
+        processed["mcp_approval_requests"][0]["mcp_tool"],
+        json!({"name": "hosted_mcp", "server_label": "test_server"})
     );
 }
 
@@ -898,7 +900,7 @@ fn serialize_mcp_approval_request() {
                     "id": "req123", "type": "mcp_approval_request", "name": "mcp_tool",
                     "server_label": "test_server", "arguments": "{}",
                 }},
-                "mcp_tool": {"name": "mcp_tool"},
+                "mcp_tool": {"name": "hosted_mcp", "server_label": "test_server"},
             })],
             ..Default::default()
         },
@@ -909,7 +911,10 @@ fn serialize_mcp_approval_request() {
         .unwrap();
     assert_eq!(requests.len(), 1);
     assert!(requests[0].get("request_item").is_some());
-    assert_eq!(requests[0]["mcp_tool"]["name"], json!("mcp_tool"));
+    assert_eq!(
+        requests[0]["mcp_tool"],
+        json!({"name": "hosted_mcp", "server_label": "test_server"})
+    );
     state.to_json_string().unwrap();
 }
 

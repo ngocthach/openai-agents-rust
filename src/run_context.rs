@@ -11,25 +11,69 @@ use serde_json::Value;
 use crate::items::{InputItem, ToolApprovalItem};
 use crate::usage::Usage;
 
-/// Approval decisions for one tool identity (`agent name` + `tool name`).
+/// Approval decisions for one tool identity (`agent name` + `tool name`): exact call decisions
+/// and an optional default for calls that have none.
+///
+/// A persistent (`always`) decision sets the default and also decides its own call exactly, so
+/// changing the default later never changes a call that was already decided.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "ApprovalRecordRepr")]
 pub struct ApprovalRecord {
-    /// `true` means always approved; otherwise the set of approved call ids.
-    #[serde(default)]
-    pub approved_always: bool,
+    /// Calls approved one by one.
     #[serde(default)]
     pub approved_call_ids: BTreeSet<String>,
-    /// `true` means always rejected; otherwise the set of rejected call ids.
-    #[serde(default)]
-    pub rejected_always: bool,
+    /// Calls rejected one by one.
     #[serde(default)]
     pub rejected_call_ids: BTreeSet<String>,
+    /// The decision for calls without an exact one: `Some(true)` always approve,
+    /// `Some(false)` always reject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_decision: Option<bool>,
     /// Custom rejection messages keyed by call id.
     #[serde(default)]
     pub rejection_messages: BTreeMap<String, String>,
-    /// Rejection message for a sticky rejection.
+    /// Rejection message of the default rejection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sticky_rejection_message: Option<String>,
+}
+
+/// The serialized form of [`ApprovalRecord`], which also reads the `approved_always` and
+/// `rejected_always` flags of earlier releases (approval wins when both are set).
+#[derive(Deserialize)]
+struct ApprovalRecordRepr {
+    #[serde(default)]
+    approved_always: bool,
+    #[serde(default)]
+    approved_call_ids: BTreeSet<String>,
+    #[serde(default)]
+    rejected_always: bool,
+    #[serde(default)]
+    rejected_call_ids: BTreeSet<String>,
+    #[serde(default)]
+    default_decision: Option<bool>,
+    #[serde(default)]
+    rejection_messages: BTreeMap<String, String>,
+    #[serde(default)]
+    sticky_rejection_message: Option<String>,
+}
+
+impl From<ApprovalRecordRepr> for ApprovalRecord {
+    fn from(repr: ApprovalRecordRepr) -> Self {
+        let legacy = if repr.approved_always {
+            Some(true)
+        } else if repr.rejected_always {
+            Some(false)
+        } else {
+            None
+        };
+        Self {
+            approved_call_ids: repr.approved_call_ids,
+            rejected_call_ids: repr.rejected_call_ids,
+            default_decision: legacy.or(repr.default_decision),
+            rejection_messages: repr.rejection_messages,
+            sticky_rejection_message: repr.sticky_rejection_message,
+        }
+    }
 }
 
 /// The decision recorded for one tool call.
@@ -116,18 +160,11 @@ pub(crate) fn detach_capabilities(
         let (unbound, capability) =
             split_bound_approval_key(&key).expect("an owned record is bound");
         let key = join_bound_approval_key(unbound, detached_capability(capability));
-        let sticky = (record.approved_always, record.rejected_always);
         let mut later = ApprovalsState::default();
-        later.0.insert(key.clone(), record);
+        later.0.insert(key, record);
         let mut merged = ApprovalsState(std::mem::take(&mut detached));
         merged.merge(&later);
         detached = merged.0;
-        let rec = detached.get_mut(&key).expect("just merged");
-        match sticky {
-            (true, _) => rec.rejected_always = false,
-            (_, true) => rec.approved_always = false,
-            _ => {}
-        }
     }
     let detached = ApprovalsState(detached);
     let capabilities = capabilities
@@ -373,8 +410,8 @@ fn hosted_legacy_name<'a>(item: &'a ToolApprovalItem, request: &HostedRequest<'a
 }
 
 /// Record one decision on a record. Port of the per-record branch of
-/// `RunContextWrapper._apply_approval_decision`: a sticky decision replaces the opposite
-/// decision wholesale, a per-call decision moves only its call id.
+/// `RunContextWrapper._apply_approval_decision`: a persistent decision sets the record's default,
+/// and every decision also decides its own call exactly, so a later default never changes it.
 fn apply_decision(
     rec: &mut ApprovalRecord,
     call_id: &str,
@@ -383,49 +420,39 @@ fn apply_decision(
     message: Option<String>,
 ) {
     if sticky {
-        if approve {
-            rec.approved_always = true;
-            rec.rejected_always = false;
-            rec.rejected_call_ids.clear();
-            rec.rejection_messages.clear();
-            rec.sticky_rejection_message = None;
-        } else {
-            rec.approved_always = false;
-            rec.approved_call_ids.clear();
-            rec.rejected_always = true;
-            match &message {
-                Some(m) => {
-                    rec.rejection_messages
-                        .insert(call_id.to_string(), m.clone());
-                }
-                None => {
-                    rec.rejection_messages.remove(call_id);
-                }
-            }
-            rec.sticky_rejection_message = message;
-        }
-        return;
+        rec.default_decision = Some(approve);
+        rec.sticky_rejection_message = message.clone();
     }
     if approve {
         rec.rejected_call_ids.remove(call_id);
-        if !rec.approved_always {
-            rec.approved_call_ids.insert(call_id.to_string());
-        }
-        rec.rejection_messages.remove(call_id);
+        rec.approved_call_ids.insert(call_id.to_string());
     } else {
         rec.approved_call_ids.remove(call_id);
-        if !rec.rejected_always {
-            rec.rejected_call_ids.insert(call_id.to_string());
+        rec.rejected_call_ids.insert(call_id.to_string());
+    }
+    match message {
+        Some(m) => {
+            rec.rejection_messages.insert(call_id.to_string(), m);
         }
-        match message {
-            Some(m) => {
-                rec.rejection_messages.insert(call_id.to_string(), m);
-            }
-            None => {
-                rec.rejection_messages.remove(call_id);
-            }
+        None => {
+            rec.rejection_messages.remove(call_id);
         }
     }
+}
+
+/// The record that decides `call_id` among `records`, in lookup order: the first with an exact
+/// decision, else the first with a default. Port of the exact-first ordering of
+/// `_approval_records_for_key`, so a default never overrides a call decided elsewhere.
+fn deciding<'a>(
+    records: impl IntoIterator<Item = &'a ApprovalRecord>,
+    call_id: &str,
+) -> Option<&'a ApprovalRecord> {
+    let records: Vec<&ApprovalRecord> = records.into_iter().collect();
+    records
+        .iter()
+        .find(|rec| per_call_status(rec, call_id).is_some())
+        .or_else(|| records.iter().find(|rec| rec.default_decision.is_some()))
+        .copied()
 }
 
 /// Only an exact-call decision. Port of `_get_per_call_approval_status_for_record`.
@@ -444,15 +471,15 @@ fn record_rejection_message(rec: &ApprovalRecord, call_id: &str) -> Option<Strin
     if rec.approved_call_ids.contains(call_id) {
         return None;
     }
-    if rec.rejected_always {
+    if rec.rejected_call_ids.contains(call_id) {
+        return rec.rejection_messages.get(call_id).cloned();
+    }
+    if rec.default_decision == Some(false) {
         return rec
             .rejection_messages
             .get(call_id)
             .or(rec.sticky_rejection_message.as_ref())
             .cloned();
-    }
-    if rec.rejected_call_ids.contains(call_id) {
-        return rec.rejection_messages.get(call_id).cloned();
     }
     None
 }
@@ -521,9 +548,9 @@ impl ApprovalsState {
     ) -> crate::Result<()> {
         let Some(request) = hosted_request(item) else {
             let key = approval_tool_key(&item.tool_name, &item.raw_item);
-            // A per-call decision about a deferred top-level tool also answers a query by its
-            // bare name; a permanent one stays under the deferred key.
-            if !always && let Some(bare) = key.strip_prefix(DEFERRED_TOP_LEVEL_PREFIX) {
+            // A decision about a deferred top-level tool also decides its call for a query by the
+            // bare name; only the deferred key takes a new default.
+            if let Some(bare) = key.strip_prefix(DEFERRED_TOP_LEVEL_PREFIX) {
                 let rec = self
                     .0
                     .entry(Self::decision_key(item, bare, fingerprint))
@@ -570,19 +597,9 @@ impl ApprovalsState {
         Ok(())
     }
 
-    /// Python's `_get_approval_status_for_record`: an exact call decision wins over the sticky
-    /// one, and approval wins when both sticky decisions are set.
+    /// Python's `_get_approval_status_for_record`: an exact call decision, else the default.
     fn record_status(rec: &ApprovalRecord, call_id: &str) -> Option<bool> {
-        if let Some(status) = per_call_status(rec, call_id) {
-            return Some(status);
-        }
-        if rec.approved_always {
-            return Some(true);
-        }
-        if rec.rejected_always {
-            return Some(false);
-        }
-        None
+        per_call_status(rec, call_id).or(rec.default_decision)
     }
 
     /// The first record, in lookup order, that decides `call_id`.
@@ -592,15 +609,17 @@ impl ApprovalsState {
         tool_name: &str,
         call_id: &str,
     ) -> Option<&ApprovalRecord> {
-        let decided = |owner: &str| {
-            lookup_names(tool_name).find_map(|name| {
-                self.0
-                    .get(&approval_key(owner, name))
-                    .filter(|rec| Self::record_status(rec, call_id).is_some())
-                    .or_else(|| self.unique_bound_record(owner, name, call_id))
+        let candidates = [agent, ""].into_iter().flat_map(|owner| {
+            lookup_names(tool_name).flat_map(move |name| {
+                [
+                    self.0.get(&approval_key(owner, name)),
+                    self.unique_bound_record(owner, name, call_id),
+                ]
+                .into_iter()
+                .flatten()
             })
-        };
-        decided(agent).or_else(|| decided(""))
+        });
+        deciding(candidates, call_id)
     }
 
     /// The capability-bound record a name-only query may read for `owner` and `name`. Port of the
@@ -646,34 +665,29 @@ impl ApprovalsState {
     ) -> ApprovalStatus {
         // A decision owned by the running agent decides first; one read from a snapshot has no
         // live owner and decides for any agent filed under this key with the same fingerprint.
-        let bound = fingerprint.and_then(|fp| {
-            [fp, detached_capability(fp)].into_iter().find_map(|fp| {
-                lookup_names(tool_name).find_map(|name| {
-                    self.0
-                        .get(&bound_approval_key(agent, name, fp))
-                        .filter(|rec| Self::record_status(rec, call_id).is_some())
+        let bound = fingerprint.into_iter().flat_map(|fp| {
+            [fp, detached_capability(fp)]
+                .into_iter()
+                .flat_map(move |fp| {
+                    lookup_names(tool_name)
+                        .filter_map(move |name| self.0.get(&bound_approval_key(agent, name, fp)))
                 })
-            })
         });
-        if let Some(rec) = bound {
+        let owned =
+            lookup_names(tool_name).filter_map(|name| self.0.get(&approval_key(agent, name)));
+        let scoped: Vec<&ApprovalRecord> = bound.chain(owned).collect();
+        // Any exact decision, also one read from an older snapshot, wins over a default.
+        if let Some(rec) = scoped
+            .iter()
+            .find(|rec| per_call_status(rec, call_id).is_some())
+        {
             return ApprovalStatus {
-                approved: Self::record_status(rec, call_id),
-                rejection_message: record_rejection_message(rec, call_id),
-            };
-        }
-        let owned = lookup_names(tool_name).find_map(|name| {
-            self.0
-                .get(&approval_key(agent, name))
-                .filter(|rec| Self::record_status(rec, call_id).is_some())
-        });
-        if let Some(rec) = owned {
-            return ApprovalStatus {
-                approved: Self::record_status(rec, call_id),
+                approved: per_call_status(rec, call_id),
                 rejection_message: record_rejection_message(rec, call_id),
             };
         }
         // A per-call decision recorded about a deferred top-level tool before it had its own key
-        // sits under the bare name; it still answers for its own call, never as a sticky grant.
+        // sits under the bare name; it still answers for its own call, never as a default.
         let bare_per_call = tool_name
             .strip_prefix(DEFERRED_TOP_LEVEL_PREFIX)
             .and_then(|bare| self.0.get(&approval_key(agent, bare)))
@@ -685,16 +699,23 @@ impl ApprovalsState {
                     .filter(|rec| per_call_status(rec, call_id).is_some())
             })
         });
-        let Some(rec) = legacy else {
-            return ApprovalStatus::default();
-        };
-        let approved = per_call_status(rec, call_id);
-        ApprovalStatus {
-            approved,
-            rejection_message: (approved == Some(false))
-                .then(|| rec.rejection_messages.get(call_id).cloned())
-                .flatten(),
+        if let Some(rec) = legacy {
+            let approved = per_call_status(rec, call_id);
+            return ApprovalStatus {
+                approved,
+                rejection_message: (approved == Some(false))
+                    .then(|| rec.rejection_messages.get(call_id).cloned())
+                    .flatten(),
+            };
         }
+        scoped
+            .into_iter()
+            .find(|rec| rec.default_decision.is_some())
+            .map(|rec| ApprovalStatus {
+                approved: rec.default_decision,
+                rejection_message: record_rejection_message(rec, call_id),
+            })
+            .unwrap_or_default()
     }
 
     /// `Some(true)` approved, `Some(false)` rejected, `None` undecided.
@@ -734,35 +755,39 @@ impl ApprovalsState {
         tool_name: &str,
         request_id: &str,
     ) -> ApprovalStatus {
-        let decided = |rec: &ApprovalRecord, exact_only: bool| {
-            let status = if exact_only {
-                per_call_status(rec, request_id)
-            } else {
-                Self::record_status(rec, request_id)
-            };
-            status.map(|approved| ApprovalStatus {
-                approved: Some(approved),
-                rejection_message: record_rejection_message(rec, request_id),
-            })
-        };
-        if let Some(found) = self
-            .0
-            .get(&hosted_server_tool_key(server_label, tool_name))
-            .and_then(|rec| decided(rec, false))
-        {
-            return found;
-        }
         // Snapshots this crate wrote before hosted identities were typed keyed the decision
         // by the owning agent and `label:tool`.
         let scoped = format!("{server_label}:{tool_name}");
-        if let Some(found) = [agent, ""]
+        let current: Vec<&ApprovalRecord> = self
+            .0
+            .get(&hosted_server_tool_key(server_label, tool_name))
+            .into_iter()
+            .chain(
+                [agent, ""]
+                    .iter()
+                    .find_map(|owner| self.0.get(&approval_key(owner, &scoped))),
+            )
+            .collect();
+        let status = |rec: &ApprovalRecord| ApprovalStatus {
+            approved: Self::record_status(rec, request_id),
+            rejection_message: record_rejection_message(rec, request_id),
+        };
+        if let Some(rec) = current
             .iter()
-            .find_map(|owner| self.0.get(&approval_key(owner, &scoped)))
-            .and_then(|rec| decided(rec, false))
+            .find(|rec| per_call_status(rec, request_id).is_some())
         {
-            return found;
+            return status(rec);
         }
-        self.hosted_legacy_exact(agent, tool_name, request_id)
+        // An exact legacy decision about this request outranks a default chosen later.
+        let legacy = self.hosted_legacy_exact(agent, tool_name, request_id);
+        if legacy.approved.is_some() {
+            return legacy;
+        }
+        current
+            .into_iter()
+            .find(|rec| rec.default_decision.is_some())
+            .map(status)
+            .unwrap_or(legacy)
     }
 
     /// An exact-call decision recorded under the request id or the bare tool name.
@@ -818,15 +843,11 @@ impl ApprovalsState {
                 }
                 // Only unbound records may answer now: an unbound sticky or exact decision of
                 // the owner, then an ownerless one.
-                let unbound = |owner: &str| {
-                    lookup_names(&key).find_map(|name| {
-                        self.0
-                            .get(&approval_key(owner, name))
-                            .filter(|rec| Self::record_status(rec, call_id).is_some())
-                    })
-                };
-                return unbound(&item.agent)
-                    .or_else(|| unbound(""))
+                let unbound = [item.agent.as_str(), ""].into_iter().flat_map(|owner| {
+                    lookup_names(&key)
+                        .filter_map(move |name| self.0.get(&approval_key(owner, name)))
+                });
+                return deciding(unbound, call_id)
                     .map(|rec| ApprovalStatus {
                         approved: Self::record_status(rec, call_id),
                         rejection_message: record_rejection_message(rec, call_id),
@@ -849,12 +870,15 @@ impl ApprovalsState {
         }
     }
 
-    /// Merge decisions from another state.
+    /// Merge decisions from another state. `other` holds the later decisions: its exact
+    /// decisions and its default replace ours for the same tool.
     pub fn merge(&mut self, other: &ApprovalsState) {
         for (k, v) in &other.0 {
             let rec = self.0.entry(k.clone()).or_default();
-            rec.approved_always |= v.approved_always;
-            rec.rejected_always |= v.rejected_always;
+            // The merged-in decisions are the later ones, so their default replaces ours.
+            if v.default_decision.is_some() {
+                rec.default_decision = v.default_decision;
+            }
             rec.approved_call_ids
                 .extend(v.approved_call_ids.iter().cloned());
             rec.rejected_call_ids
@@ -900,6 +924,54 @@ struct Inner {
     /// The capability each function-tool approval the runner raised was asked for, keyed by
     /// call id. A decision on that call is bound to it; see [`ApprovalCapability`].
     approval_capabilities: BTreeMap<String, ApprovalCapability>,
+    /// Calls of local MCP tools bound to an agent's `tool_needs_approval` policy, by call id.
+    /// Their approval must be given live, per call: see [`Inner::protected_status`].
+    mcp_protected: BTreeSet<String>,
+    /// The live approvals of protected calls. Never exported or serialized, so a restored run
+    /// asks again. Mirrors `_ApprovalRecord.live_mcp_grants`.
+    mcp_grants: BTreeSet<String>,
+}
+
+/// Refused for a persistent decision on a protected local MCP call.
+pub(crate) const MCP_PER_CALL_DECISION: &str =
+    "Local MCP tool policies require a per-call decision.";
+
+impl Inner {
+    /// `status` as it governs `call_id`: a protected call is approved only by a live grant,
+    /// whatever approval was recorded for it, while a rejection still holds. Port of
+    /// `_get_approval_status_for_record`'s live-grant rule.
+    fn protected_status(&self, call_id: &str, status: Option<bool>) -> Option<bool> {
+        if !self.mcp_protected.contains(call_id) {
+            return status;
+        }
+        if self.mcp_grants.contains(call_id) {
+            return Some(true);
+        }
+        status.filter(|approved| !approved)
+    }
+
+    /// Record a decision on a protected call, or `None` when the call is not protected. An
+    /// approval is held as a live grant only; a rejection drops any grant and is recorded as
+    /// usual.
+    fn decide_protected(
+        &mut self,
+        call_id: &str,
+        always: bool,
+        approve: bool,
+    ) -> Option<crate::Result<()>> {
+        if !self.mcp_protected.contains(call_id) {
+            return None;
+        }
+        if always {
+            return Some(Err(crate::AgentsError::user(MCP_PER_CALL_DECISION)));
+        }
+        if approve {
+            self.mcp_grants.insert(call_id.to_string());
+            return Some(Ok(()));
+        }
+        self.mcp_grants.remove(call_id);
+        None
+    }
 }
 
 /// The invocation a function-tool decision binds: the call id, the tool it routes to and its
@@ -956,6 +1028,9 @@ pub struct RunContext<C> {
     /// clones (every run that reuses this context), fresh for a nested agent-tool context.
     /// Mirrors the `executed`/`completed` flags of `RunContextWrapper._tool_invocations`.
     uncommitted: Arc<Mutex<BTreeSet<String>>>,
+    /// Function calls whose output was never committed, by call id, and whether each was made to
+    /// a local MCP tool bound to an agent's approval policy. Shared and reset like `uncommitted`.
+    open_function_calls: Arc<Mutex<BTreeMap<String, bool>>>,
     /// Computers lazily created by computer tools for this run, keyed by tool id. Shared by
     /// clones like `uncommitted`, fresh for a nested agent-tool context.
     computers: Arc<Mutex<BTreeMap<u64, crate::tool::ResolvedComputer>>>,
@@ -968,6 +1043,7 @@ impl<C> Clone for RunContext<C> {
             inner: self.inner.clone(),
             tool_input: self.tool_input.clone(),
             uncommitted: self.uncommitted.clone(),
+            open_function_calls: self.open_function_calls.clone(),
             computers: self.computers.clone(),
         }
     }
@@ -989,6 +1065,7 @@ impl<C> RunContext<C> {
             inner: Arc::new(Mutex::new(Inner::default())),
             tool_input: None,
             uncommitted: Arc::default(),
+            open_function_calls: Arc::default(),
             computers: Arc::default(),
         }
     }
@@ -1000,6 +1077,7 @@ impl<C> RunContext<C> {
             inner: Arc::new(Mutex::new(Inner::default())),
             tool_input: None,
             uncommitted: Arc::default(),
+            open_function_calls: Arc::default(),
             computers: Arc::default(),
         }
     }
@@ -1030,6 +1108,12 @@ impl<C> RunContext<C> {
             .expect("run context poisoned")
             .usage
             .add(usage);
+        crate::usage::record_span_usage(self.usage_key(), usage);
+    }
+
+    /// Identifies this run's usage accumulator, shared by every clone and nested agent-tool run.
+    pub(crate) fn usage_key(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
     }
 
     /// Replace the usage total (used when resuming from a state).
@@ -1080,6 +1164,7 @@ impl<C> RunContext<C> {
             inner: self.inner.clone(),
             tool_input: Some(Arc::new(tool_input)),
             uncommitted: self.uncommitted.clone(),
+            open_function_calls: self.open_function_calls.clone(),
             computers: self.computers.clone(),
         }
     }
@@ -1096,9 +1181,41 @@ impl<C> RunContext<C> {
     pub(crate) fn with_fresh_invocations(&self) -> Self {
         RunContext {
             uncommitted: Arc::default(),
+            open_function_calls: Arc::default(),
             computers: Arc::default(),
             ..self.clone()
         }
+    }
+
+    /// Open a function call the model just made. Returns `false`, changing nothing, when the
+    /// call id is still open on this context and either call is bound to a local MCP approval
+    /// policy: such an approval belongs to one call. Port of the fresh-call check of
+    /// `_tool_invocation_status`.
+    pub(crate) fn open_function_call(&self, call_id: &str, mcp_policy: bool) -> bool {
+        let mut open = self
+            .open_function_calls
+            .lock()
+            .expect("run context poisoned");
+        match open.get(call_id) {
+            Some(protected) => !(mcp_policy || *protected),
+            None => {
+                open.insert(call_id.to_string(), mcp_policy);
+                true
+            }
+        }
+    }
+
+    /// Record that the output of a function call was committed, so its call id is free again.
+    pub(crate) fn close_function_call(&self, call_id: &str) {
+        self.open_function_calls
+            .lock()
+            .expect("run context poisoned")
+            .remove(call_id);
+    }
+
+    /// Whether `call_id` is marked as a call of a policy-bound local MCP tool.
+    pub(crate) fn is_protected_mcp_call(&self, call_id: &str) -> bool {
+        self.lock().mcp_protected.contains(call_id)
     }
 
     /// Record that the tool behind `call_id` is about to run its body.
@@ -1170,6 +1287,9 @@ impl<C> RunContext<C> {
         message: Option<String>,
     ) -> crate::Result<()> {
         let mut inner = self.lock();
+        if let Some(decided) = inner.decide_protected(item.call_id(), always, approve) {
+            return decided;
+        }
         let Inner {
             approvals,
             approval_capabilities,
@@ -1282,7 +1402,7 @@ impl<C> RunContext<C> {
         if let Some((approved, _)) = inner.approvals.hosted_query(tool_name, call_id) {
             return Some(approved);
         }
-        inner.approvals.status(agent, tool_name, call_id)
+        inner.protected_status(call_id, inner.approvals.status(agent, tool_name, call_id))
     }
 
     /// The decision for a function tool call, without an old snapshot's ownerless sticky
@@ -1294,9 +1414,13 @@ impl<C> RunContext<C> {
         call_id: &str,
         fingerprint: Option<&str>,
     ) -> ApprovalStatus {
-        self.lock()
-            .approvals
-            .function_tool_status(agent, tool_name, call_id, fingerprint)
+        let inner = self.lock();
+        let mut status =
+            inner
+                .approvals
+                .function_tool_status(agent, tool_name, call_id, fingerprint);
+        status.approved = inner.protected_status(call_id, status.approved);
+        status
     }
 
     /// Custom rejection message for a rejected call, if one was provided.
@@ -1319,9 +1443,34 @@ impl<C> RunContext<C> {
     ) -> ApprovalStatus {
         let inner = self.lock();
         let fingerprint = capability_for(&inner.approval_capabilities, item);
-        inner
+        let mut status = inner
             .approvals
-            .status_for_item_bound(item, call_id, fingerprint)
+            .status_for_item_bound(item, call_id, fingerprint);
+        status.approved = inner.protected_status(call_id, status.approved);
+        status
+    }
+
+    /// Mark `call_id` as a call of a local MCP tool bound to an agent's approval policy; see
+    /// [`Inner::protected_status`]. Returns whether it was not marked yet.
+    pub(crate) fn protect_mcp_call(&self, call_id: &str) -> bool {
+        self.lock().mcp_protected.insert(call_id.to_string())
+    }
+
+    /// The live approvals of protected calls, to carry them to an in-memory [`RunState`].
+    ///
+    /// [`RunState`]: crate::run_state::RunState
+    pub(crate) fn export_mcp_grants(&self) -> BTreeSet<String> {
+        self.lock().mcp_grants.clone()
+    }
+
+    /// Take over the live approvals an in-memory [`RunState`] carries, and the calls they are
+    /// for, which are protected.
+    ///
+    /// [`RunState`]: crate::run_state::RunState
+    pub(crate) fn import_mcp_grants(&self, grants: &BTreeSet<String>) {
+        let mut inner = self.lock();
+        inner.mcp_protected.extend(grants.iter().cloned());
+        inner.mcp_grants.extend(grants.iter().cloned());
     }
 
     /// The decision for a hosted MCP request, scoped by its server label and tool name.
@@ -1384,6 +1533,11 @@ impl<C> RunContext<C> {
         self.lock()
             .nested_states
             .extend(states.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+
+    /// The parked nested state of `call_id`, left in place.
+    pub(crate) fn peek_nested_state(&self, call_id: &str) -> Option<Value> {
+        self.lock().nested_states.get(call_id).cloned()
     }
 
     pub(crate) fn take_nested_state(&self, call_id: &str) -> Option<Value> {
@@ -1505,6 +1659,9 @@ impl<C: Send + Sync + 'static> RunContext<C> {
             })?;
         let fingerprint = owned_capability(agent, tool);
         let mut inner = self.lock();
+        if let Some(decided) = inner.decide_protected(item.call_id(), always, approve) {
+            return decided;
+        }
         inner
             .approvals
             .decide(item, always, approve, message, Some(&fingerprint))?;

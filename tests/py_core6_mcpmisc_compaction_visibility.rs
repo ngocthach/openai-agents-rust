@@ -1313,7 +1313,7 @@ async fn manual_compaction_refreshes_expired_encrypted_history() {
         assert!(session.get_items(None).await.unwrap().is_empty());
         compaction.run_compaction(force()).await.unwrap();
         assert_eq!(endpoint.requests().len(), 1, "outer={outer}");
-        assert_eq!(endpoint.requests()[0]["model"], "gpt-4.1");
+        assert_eq!(endpoint.requests()[0]["model"], "gpt-6-luna");
         assert_eq!(endpoint.inputs()[0], Vec::<Value>::new());
         assert!(session.get_items(None).await.unwrap().is_empty());
 

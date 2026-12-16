@@ -29,7 +29,7 @@ use serde_json::{Map, Value, json};
 
 const SECRET: &str = "synthetic-private-exception-detail";
 const SENTINEL: &str = "synthetic-private-tool-detail";
-const GENERIC: &str = "An error occurred while running the tool. Please try again.";
+const GENERIC: &str = "An error occurred while running the tool.";
 const APPROVED: &str = "Order IDs must start with ORD-.";
 
 // ---------------------------------------------------------------------------
@@ -792,4 +792,38 @@ async fn model_error_annotation_respects_log_redaction() {
     assert!(!logs().contains("model-secret"));
     let exported = serde_json::to_string(&span.export()).unwrap();
     assert!(!exported.contains("model-secret"), "{exported}");
+}
+
+/// A handled tool failure logs only its kind ("Tool" or "MCP tool") when tool data is
+/// redacted, and the tool's name, arguments and error otherwise.
+#[tokio::test]
+async fn handled_failure_log_names_the_tool_only_when_tool_data_is_logged() {
+    for mcp in [false, true] {
+        for redacted in [true, false] {
+            let _f = fixture().await;
+            set_dont_log_tool_data(redacted);
+            let model = make_model("lookup");
+            let mut agent = Agent::<()>::new("test").with_model_instance(model.clone());
+            agent = if mcp {
+                agent.with_mcp_server(Arc::new(FailingServer {
+                    config: MCPServerConfig::default(),
+                }) as Arc<dyn MCPServer>)
+            } else {
+                agent.with_tool(failing_tool("lookup", SECRET.to_string()))
+            };
+            run(agent, "start", false, RunOptions::default())
+                .await
+                .unwrap();
+            let logs = logs();
+            let label = if mcp { "MCP tool" } else { "Tool" };
+            if redacted {
+                assert!(logs.contains(&format!(": {label} failed")), "{logs}");
+                assert!(!logs.contains("lookup"), "{logs}");
+                assert!(!logs.contains(SECRET), "{logs}");
+            } else {
+                assert!(logs.contains(&format!("{label} lookup failed")), "{logs}");
+                assert!(logs.contains(SECRET), "{logs}");
+            }
+        }
+    }
 }

@@ -619,6 +619,12 @@ fn transcription_config(model: &str, settings: &STTModelSettings) -> Value {
 /// base URL with the scheme swapped), the query already on that URL, and the client's
 /// `default_query`, with `intent=transcription` forced last.
 fn websocket_url(client: &OpenAIClient) -> String {
+    realtime_url(client, "intent", "transcription")
+}
+
+/// The client's Realtime WebSocket URL with `name=value` as the last query parameter, which
+/// replaces any `name` already on the URL or in the client's default query.
+pub(crate) fn realtime_url(client: &OpenAIClient, name: &str, value: &str) -> String {
     let configured = client.websocket_base_url();
     let configured = match configured.split_once("://") {
         Some(("https", rest)) => format!("wss://{rest}"),
@@ -638,19 +644,19 @@ fn websocket_url(client: &OpenAIClient) -> String {
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
             (name.to_string(), value.to_string())
         })
-        .filter(|(name, _)| name != "intent")
+        .filter(|(existing, _)| existing != name)
         .collect();
     let mut defaults: Vec<(&String, &String)> = client
         .default_query()
         .iter()
-        .filter(|(name, _)| name.as_str() != "intent")
+        .filter(|(existing, _)| existing.as_str() != name)
         .collect();
     defaults.sort_unstable();
-    for (name, value) in defaults {
-        params.retain(|(existing, _)| existing != name);
-        params.push((name.clone(), url_encode(value)));
+    for (default, default_value) in defaults {
+        params.retain(|(existing, _)| existing != default);
+        params.push((default.clone(), url_encode(default_value)));
     }
-    params.push(("intent".to_string(), "transcription".to_string()));
+    params.push((name.to_string(), url_encode(value)));
     let query = params
         .iter()
         .map(|(name, value)| format!("{}={}", url_encode(name), value))

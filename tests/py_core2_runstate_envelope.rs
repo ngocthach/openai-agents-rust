@@ -11,7 +11,8 @@ use std::sync::Arc;
 use openai_agents_sdk::items::{FunctionCall, InputItem, RunItem, RunItemKind, ToolApprovalItem};
 use openai_agents_sdk::run_config::ReasoningItemIdPolicy;
 use openai_agents_sdk::run_state::{
-    CURRENT_SCHEMA_VERSION, ProcessedResponseSnapshot, RunState, SUPPORTED_SCHEMA_VERSIONS,
+    CURRENT_SCHEMA_VERSION, MCP_APPROVAL_SCHEMA_VERSION, ProcessedResponseSnapshot, RunState,
+    SUPPORTED_SCHEMA_VERSIONS,
 };
 use openai_agents_sdk::testing::{FakeModel, assistant_message};
 use openai_agents_sdk::tracing::TraceState;
@@ -250,8 +251,8 @@ fn throws_error_if_schema_version_is_missing_or_invalid() {
     json_data["$schemaVersion"] = json!("0.1");
     let message = err_text(RunState::from_json_str(&json_data.to_string()));
     let expected = format!(
-        "Run state schema version is not supported. Supported versions are: {}. New snapshots \
-         are written as version {CURRENT_SCHEMA_VERSION}.",
+        "Run state schema version is not supported. Supported versions are: {}. The latest \
+         supported version is {MCP_APPROVAL_SCHEMA_VERSION}.",
         lexicographic_versions()
     );
     assert!(message.contains(&expected), "{message}");
@@ -856,7 +857,7 @@ fn from_json_missing_schema_version() {
 #[test]
 fn from_json_unsupported_schema_version() {
     let next = {
-        let (major, minor) = CURRENT_SCHEMA_VERSION.split_once('.').unwrap();
+        let (major, minor) = MCP_APPROVAL_SCHEMA_VERSION.split_once('.').unwrap();
         format!("{major}.{}", minor.parse::<u32>().unwrap() + 1)
     };
     for version in [next.as_str(), "2.0", "9.9"] {
@@ -1117,7 +1118,12 @@ fn supported_schema_versions_match_released_boundary() {
         "1.18",
         "1.19",
         "1.20",
+        "1.21",
+        "1.22",
+        // 1.23 and 1.24 belong to Python's 1.0 preview line.
+        "1.25",
         CURRENT_SCHEMA_VERSION,
+        MCP_APPROVAL_SCHEMA_VERSION,
     ];
     assert_eq!(SUPPORTED_SCHEMA_VERSIONS.to_vec(), expected.to_vec());
     assert!(SUPPORTED_SCHEMA_VERSIONS.contains(&CURRENT_SCHEMA_VERSION));

@@ -494,3 +494,112 @@ async fn tracing_disabled_skips_the_session_update() {
     model.close().await.unwrap();
     server.stop();
 }
+
+/// Python: `test_manual_interrupt_suppresses_in_flight_audio_from_current_response`. A manual
+/// interrupt names no response, yet it stops the one in flight: a late frame of that response is
+/// dropped, the response is cancelled, and the next response plays normally.
+#[tokio::test]
+async fn manual_interrupt_suppresses_late_audio_from_the_current_response() {
+    for custom_playback in [false, true] {
+        let mut server = MockRealtimeServer::start().await;
+        let tracker = custom_playback.then(RealtimePlaybackTracker::shared);
+        let (model, mut events) = connect(&server, None, tracker.clone()).await;
+        server.push(session_created(Some(
+            json!({"type": "audio/pcm", "rate": 24000}),
+        )));
+        let frame = |response_id: &str| {
+            json!({
+                "type": "response.output_audio.delta", "event_id": "evt", "output_index": 0,
+                "item_id": format!("item_{response_id}"),
+                "content_index": 0,
+                "response_id": response_id,
+                "delta": base64_encode(&vec![0u8; 4800]),
+            })
+        };
+        let created = |id: &str| json!({"type": "response.created", "event_id": "evt", "response": {"id": id}});
+        let done = |id: &str| {
+            json!({"type": "response.done", "event_id": "evt",
+                   "response": {"id": id, "status": "completed", "output": []}})
+        };
+
+        server.push(created("old"));
+        server.push(frame("old"));
+        let mut seen: Vec<(String, String)> = Vec::new();
+        let first = wait_for_event(&mut events, |event| match event {
+            RealtimeModelEvent::Audio(audio) => Some(audio.item_id.clone()),
+            _ => None,
+        })
+        .await;
+        seen.push(("audio".to_string(), first));
+        if let Some(tracker) = &tracker {
+            tracker.on_play_ms("item_old", 0, 0.0);
+        }
+
+        model
+            .send_event(RealtimeModelSendEvent::interrupt())
+            .await
+            .unwrap();
+        let truncate = server.next_frame("conversation.item.truncate").await;
+        assert_eq!(truncate["item_id"], "item_old", "custom={custom_playback}");
+        let cancel = server.next_frame("response.cancel").await;
+        assert_eq!(
+            cancel["type"], "response.cancel",
+            "custom={custom_playback}"
+        );
+
+        // A frame of the interrupted response arrives late, then the next response starts.
+        server.push(frame("old"));
+        server.push(done("old"));
+        server.push(created("new"));
+        server.push(frame("new"));
+        loop {
+            let event = wait_for_event(&mut events, |event| match event {
+                RealtimeModelEvent::Audio(audio) => Some(("audio", audio.item_id.clone())),
+                RealtimeModelEvent::AudioInterrupted { item_id, .. } => {
+                    Some(("audio_interrupted", item_id))
+                }
+                _ => None,
+            })
+            .await;
+            let last = event.1 == "item_new";
+            seen.push((event.0.to_string(), event.1));
+            if last {
+                break;
+            }
+        }
+        assert_eq!(
+            seen,
+            [
+                ("audio".to_string(), "item_old".to_string()),
+                ("audio_interrupted".to_string(), "item_old".to_string()),
+                ("audio".to_string(), "item_new".to_string()),
+            ],
+            "custom={custom_playback}"
+        );
+
+        // The next manual interrupt stops the new response like any other.
+        if let Some(tracker) = &tracker {
+            tracker.on_play_ms("item_new", 0, 0.0);
+        }
+        model
+            .send_event(RealtimeModelSendEvent::interrupt())
+            .await
+            .unwrap();
+        let interrupted = wait_for_event(&mut events, |event| match event {
+            RealtimeModelEvent::AudioInterrupted { item_id, .. } => Some(item_id),
+            _ => None,
+        })
+        .await;
+        assert_eq!(interrupted, "item_new", "custom={custom_playback}");
+        let truncate = server.next_frame("conversation.item.truncate").await;
+        assert_eq!(truncate["item_id"], "item_new", "custom={custom_playback}");
+        let cancel = server.next_frame("response.cancel").await;
+        assert_eq!(
+            cancel["type"], "response.cancel",
+            "custom={custom_playback}"
+        );
+
+        model.close().await.unwrap();
+        server.stop();
+    }
+}

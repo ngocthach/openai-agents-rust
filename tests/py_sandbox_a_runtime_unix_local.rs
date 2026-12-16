@@ -653,3 +653,75 @@ fn an_absolute_acknowledgement_does_not_follow_a_moved_workspace_root() {
         .authorize_mount_activation(&mount, "/workspace/data")
         .expect("the original path stays acknowledged");
 }
+
+/// One `nested/data.txt` member holding `contents`.
+fn nested_file_archive() -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(8);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, "nested/data.txt", &b"contents"[..])
+        .unwrap();
+    builder.into_inner().unwrap()
+}
+
+/// `test_hydrate_workspace_preserves_configured_root_alias` and
+/// `test_hydrate_workspace_preserves_write_only_directory_access`: a workspace root configured
+/// through a symlink, or below one, restores into the directory the link names and leaves the
+/// link in place, including when the directories are write-only.
+#[tokio::test]
+async fn hydrating_through_a_root_alias_restores_into_its_target() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let set_mode = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for parent_alias in [false, true] {
+        for mode in [0o700, 0o300] {
+            let temp = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(temp.path()).unwrap();
+            let physical = base.join("physical");
+            let workspace = physical.join("workspace");
+            std::fs::create_dir_all(&workspace).unwrap();
+            let logical = if parent_alias {
+                let alias = base.join("parent-alias");
+                symlink(&physical, &alias).unwrap();
+                alias
+            } else {
+                physical.clone()
+            };
+            let root = logical.join("root-alias");
+            symlink("workspace", &root).unwrap();
+            set_mode(&physical, mode);
+            set_mode(&workspace, mode);
+
+            let client = UnixLocalSandboxClient::new();
+            let restored = async {
+                let session = client
+                    .create(Some(Manifest::new().with_root(root.to_string_lossy())))
+                    .await?;
+                session.hydrate_workspace(&nested_file_archive()).await
+            }
+            .await;
+            set_mode(&physical, 0o700);
+            set_mode(&workspace, 0o700);
+
+            let case = format!("parent_alias={parent_alias} mode={mode:o}");
+            restored.unwrap_or_else(|error| panic!("{case}: {}", error.message));
+            assert_eq!(
+                std::fs::read(workspace.join("nested/data.txt")).unwrap(),
+                b"contents",
+                "{case}"
+            );
+            assert!(
+                std::fs::symlink_metadata(&root)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "{case}"
+            );
+            assert_eq!(std::fs::canonicalize(&root).unwrap(), workspace, "{case}");
+        }
+    }
+}

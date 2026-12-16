@@ -365,10 +365,8 @@ impl DockerSandboxClient {
         }
         // Bind and volume mounts are attached by the container runtime, before the session
         // starts, so they are resolved from the manifest here rather than during materialization.
-        let mut privileges = ContainerPrivileges::None;
         for (mount, mount_path) in manifest.mount_targets() {
             mount.validate()?;
-            privileges = privileges.max(mount.strategy.container_privileges());
             if let Some(args) =
                 mount
                     .strategy
@@ -377,9 +375,6 @@ impl DockerSandboxClient {
                 argv.extend(args);
             }
         }
-        // A capability or a device cannot be added to a running container, so an in-container
-        // FUSE or `mount(2)` helper has to be provided for here or it can never work.
-        argv.extend(container_privilege_args(privileges));
         // A manifest grant with a host path is a bind mount: the sandbox cannot reach a host
         // directory the runtime did not attach.
         for grant in manifest.extra_path_grants() {
@@ -580,6 +575,9 @@ impl SandboxClient for DockerSandboxClient {
             inspect_container(self.runner.as_ref(), &container_id).await
         };
         if let Some(attrs) = attrs {
+            // A container created with mount privileges (by an older release, or by hand since
+            // the pause) could let the sandbox remount host storage, so it is never reattached.
+            assert_container_unprivileged(&attrs)?;
             // Reattaching a running container needs the same live removal binding.
             if let Some(authority) = &removal {
                 authority.assert_bound(&container_id, &manifest).await?;
@@ -1595,21 +1593,38 @@ impl SandboxSession for DockerSandboxSession {
     }
 
     async fn ls(&self, path: &str) -> SandboxResult<Vec<crate::sandbox::types::FileEntry>> {
+        use super::docker_listing::{
+            LIST_DIRECTORY_SCRIPT, check_windows_host_names, parse_directory_listing,
+        };
+
         let resolved = self.resolve_in_container(path, 0).await?;
+        // Names come from exact, NUL-separated paths, never from `ls`'s display text.
         let command = vec![
-            "ls".to_string(),
-            "-la".to_string(),
-            "--".to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            LIST_DIRECTORY_SCRIPT.to_string(),
+            "sh".to_string(),
             resolved.clone(),
         ];
         let result = self.exec(ExecRequest::argv(command.clone())).await?;
         if !result.ok() {
             return Err(SandboxError::exec_nonzero(&command, &result));
         }
-        Ok(crate::sandbox::types::parse_ls_la(
-            &result.stdout_text(),
-            &resolved,
-        ))
+        let invalid = |detail: String| {
+            SandboxError::new(
+                ErrorCode::ExecTransportError,
+                format!("Invalid Docker directory listing for `{resolved}`: {detail}"),
+            )
+            .with_context("path", resolved.clone())
+            .with_retryable(false)
+        };
+        let entries = parse_directory_listing(&result.stdout, &resolved).map_err(invalid)?;
+        // Callers join each name under a local directory; on Windows a backslash or drive
+        // prefix would change where it lands, so the whole listing is refused first.
+        if cfg!(windows) {
+            check_windows_host_names(&entries).map_err(invalid)?;
+        }
+        Ok(entries)
     }
 
     async fn mkdir(&self, path: &str, parents: bool) -> SandboxResult<()> {
@@ -1874,6 +1889,9 @@ impl SandboxSession for DockerSandboxSession {
 
     async fn hydrate_workspace(&self, archive: &[u8]) -> SandboxResult<()> {
         crate::sandbox::archive::validate_hydrate_archive(archive)?;
+        // Restored files never regain setuid or setgid in the backend.
+        let prepared = crate::sandbox::archive::prepare_tar_bytes_for_hydration(archive)?;
+        let archive: &[u8] = &prepared;
         let root = self.manifest.root().to_string();
         let script = format!(
             "mkdir -p {root} && tar -xzf - -C {root}",
@@ -1993,29 +2011,6 @@ async fn run_piped(
         stderr,
         exit_code: status.code().unwrap_or(-1),
     })
-}
-
-/// The `docker create` arguments that grant `privileges`.
-///
-/// Mirrors Python's `_manifest_requires_fuse` / `_manifest_requires_sys_admin` branches.
-/// `apparmor:unconfined` goes with `CAP_SYS_ADMIN` because the default AppArmor profile denies
-/// `mount(2)` even to a capable process.
-fn container_privilege_args(privileges: ContainerPrivileges) -> Vec<String> {
-    let mut argv: Vec<String> = Vec::new();
-    match privileges {
-        ContainerPrivileges::None => return argv,
-        ContainerPrivileges::FuseDevice => {
-            argv.extend(["--device".to_string(), "/dev/fuse".to_string()]);
-        }
-        ContainerPrivileges::SysAdmin => {}
-    }
-    argv.extend([
-        "--cap-add".to_string(),
-        "SYS_ADMIN".to_string(),
-        "--security-opt".to_string(),
-        "apparmor:unconfined".to_string(),
-    ]);
-    argv
 }
 
 /// The `docker container inspect` attributes of `container_id`, or `None` when it is gone.
@@ -2179,26 +2174,24 @@ pub fn redact_for_protected_mounts(manifest: &Manifest, error: SandboxError) -> 
     safe
 }
 
-/// Reject a manifest whose host path grants Docker cannot attach safely.
+/// Reject a manifest Docker cannot attach safely: in-container storage mounts, and host path
+/// grants that collide with each other or with the workspace's volumes.
 ///
-/// A verbatim port of Python's `_validate_docker_path_grants`.
+/// A port of Python's `_validate_docker_manifest`. Docker containers are created without
+/// `CAP_SYS_ADMIN`, `/dev/fuse` or an unconfined AppArmor profile, which would let a sandbox
+/// process remount storage (a read-only host bind included), so an in-container mount helper
+/// could never work there.
 pub fn validate_docker_path_grants(manifest: &Manifest) -> SandboxResult<()> {
-    let mut privileges = ContainerPrivileges::None;
-    for (mount, _) in manifest.mount_targets() {
-        privileges = privileges.max(mount.strategy.container_privileges());
-    }
-    let has_read_only_host_grant = manifest
-        .extra_path_grants()
-        .iter()
-        .any(|grant| grant.host_path.is_some() && grant.read_only);
-    if has_read_only_host_grant && privileges != ContainerPrivileges::None {
-        // `CAP_SYS_ADMIN` lets a sandbox process remount a read-only host bind writable, so the
-        // grant would not be read-only in practice.
+    // A custom strategy that asks for container privileges is refused for the same reason.
+    if manifest.mount_targets().iter().any(|(mount, _)| {
+        mount.strategy.strategy_type() == "in_container"
+            || mount.strategy.container_privileges() != ContainerPrivileges::None
+    }) {
         return Err(SandboxError::new(
             ErrorCode::MountConfigInvalid,
-            "Docker read-only host_path grants cannot be combined with in-container storage \
-             mounts that require SYS_ADMIN; remove the host grant or use a storage strategy that \
-             does not require container mount privileges",
+            "Docker does not support in-container storage mounts. Use \
+             DockerVolumeMountStrategy with a compatible volume driver or mount the storage on \
+             the Docker host and expose it through a trusted host_path grant.",
         ));
     }
 
@@ -2250,6 +2243,28 @@ pub fn validate_docker_path_grants(manifest: &Manifest) -> SandboxResult<()> {
 
 fn container_inspect_mismatch(message: impl Into<String>) -> SandboxError {
     SandboxError::new(ErrorCode::SessionStateMismatch, message)
+}
+
+/// Reject reattaching to a container that runs privileged or with added capabilities, or whose
+/// host configuration cannot be read.
+pub fn assert_container_unprivileged(attrs: &serde_json::Value) -> SandboxResult<()> {
+    let truthy = |value: Option<&serde_json::Value>| match value {
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => false,
+        Some(serde_json::Value::Array(items)) => !items.is_empty(),
+        Some(serde_json::Value::String(text)) => !text.is_empty(),
+        Some(_) => true,
+    };
+    match attrs.get("HostConfig") {
+        Some(config @ serde_json::Value::Object(_))
+            if !truthy(config.get("Privileged")) && !truthy(config.get("CapAdd")) =>
+        {
+            Ok(())
+        }
+        _ => Err(container_inspect_mismatch(
+            "Existing Docker sandbox must have an inspectable host configuration without \
+             privileged mode or added capabilities; create a fresh sandbox session",
+        )),
+    }
 }
 
 /// Reject reattaching to a container whose network stack is not the persisted one.
@@ -2452,41 +2467,23 @@ mod privilege_tests {
     }
 
     #[test]
-    fn grants_only_what_a_mount_needs() {
-        assert!(container_privilege_args(ContainerPrivileges::None).is_empty());
-        assert_eq!(
-            container_privilege_args(ContainerPrivileges::SysAdmin),
-            vec![
-                "--cap-add",
-                "SYS_ADMIN",
-                "--security-opt",
-                "apparmor:unconfined"
-            ]
+    fn only_an_unprivileged_container_is_reattached() {
+        assert!(assert_container_unprivileged(&serde_json::json!({"HostConfig": {}})).is_ok());
+        assert!(
+            assert_container_unprivileged(
+                &serde_json::json!({"HostConfig": {"Privileged": false, "CapAdd": null}})
+            )
+            .is_ok()
         );
-        assert_eq!(
-            container_privilege_args(ContainerPrivileges::FuseDevice),
-            vec![
-                "--device",
-                "/dev/fuse",
-                "--cap-add",
-                "SYS_ADMIN",
-                "--security-opt",
-                "apparmor:unconfined"
-            ]
-        );
-    }
-
-    #[test]
-    fn the_strongest_requirement_wins() {
-        // `max` over the enum is what `create_session` folds the manifest's mounts with.
-        assert_eq!(
-            ContainerPrivileges::SysAdmin.max(ContainerPrivileges::FuseDevice),
-            ContainerPrivileges::FuseDevice
-        );
-        assert_eq!(
-            ContainerPrivileges::None.max(ContainerPrivileges::SysAdmin),
-            ContainerPrivileges::SysAdmin
-        );
+        for attrs in [
+            serde_json::json!({}),
+            serde_json::json!({"HostConfig": null}),
+            serde_json::json!({"HostConfig": {"Privileged": true}}),
+            serde_json::json!({"HostConfig": {"CapAdd": ["SYS_ADMIN"]}}),
+        ] {
+            let error = assert_container_unprivileged(&attrs).expect_err("refused");
+            assert!(error.message.contains("without privileged mode"), "{attrs}");
+        }
     }
 }
 

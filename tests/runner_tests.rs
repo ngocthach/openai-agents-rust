@@ -409,7 +409,7 @@ async fn tool_errors_timeouts_and_not_found() {
     assert!(
         outputs
             .iter()
-            .any(|o| o == "An error occurred while running the tool. Please try again.")
+            .any(|o| o == "An error occurred while running the tool.")
     );
     assert!(
         outputs

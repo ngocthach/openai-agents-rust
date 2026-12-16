@@ -252,6 +252,16 @@ impl SandboxSession for ApplyPatchSession {
         self.write_file_as(&normalized, contents, user).await
     }
 
+    /// The in-memory store has no permission bits, so a private create is an ordinary one.
+    async fn write_new_private_file(
+        &self,
+        path: &str,
+        contents: &[u8],
+        user: Option<&User>,
+    ) -> SandboxResult<()> {
+        self.write_new_file(path, contents, user).await
+    }
+
     async fn read_file_as(&self, path: &str, user: Option<&User>) -> SandboxResult<Vec<u8>> {
         self.note("read", user);
         self.read_file(path).await

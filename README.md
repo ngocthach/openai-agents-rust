@@ -4,7 +4,7 @@
 [![docs.rs](https://docs.rs/openai-agents-sdk/badge.svg)](https://docs.rs/openai-agents-sdk)
 
 An unofficial Rust port of the [OpenAI Agents SDK](https://openai.github.io/openai-agents-python/)
-(Python `openai-agents` 0.24). It keeps the same small set of primitives:
+(Python `openai-agents` 0.27, synced with upstream main at `3a97a1294`). It keeps the same small set of primitives:
 
 - **Agents**: LLMs configured with instructions, tools, guardrails and handoffs.
 - **Agents as tools / Handoffs**: delegate work to other agents.
@@ -36,6 +36,7 @@ Optional features:
 | `encrypt` | `memory::EncryptedSession` (Fernet, wire-compatible with the Python SDK) |
 | `redis` / `mongodb` / `sqlx` | `RedisSession`, `MongoDBSession`, `SqlxSession` (PostgreSQL/MySQL; needs Rust 1.94) |
 | `provider-auth` | Request signing and OAuth for Bedrock, SageMaker and Vertex AI models in `extensions::models` |
+| `a2a` | `extensions::a2a::A2AClient`, a typed client of an approved A2A 1.0 JSON-RPC peer |
 
 `DaprSession` and `OpenAIResponsesCompactionSession` need no feature.
 
@@ -234,7 +235,15 @@ target, so nothing is printed until a backend is installed. `enable_verbose_stdo
 installs a built-in one for SDK messages only (the port of Python's call of the same name); any
 other backend (`env_logger`, `tracing-subscriber`, ...) works too — just enable `openai.agents` at
 debug level. Model and tool payloads stay redacted either way until
-`set_dont_log_model_data(false)` / `OPENAI_AGENTS_DONT_LOG_MODEL_DATA=0` allow them.
+`set_dont_log_model_data(false)` / `OPENAI_AGENTS_DONT_LOG_MODEL_DATA=0` allow them (only `0` or
+`false` turns redaction off; any other value keeps it on).
+
+The WebSocket transports (Responses over WebSocket, Realtime, voice, sandbox terminals) use
+`tungstenite`, which logs through the same facade under its own targets: at trace level it logs
+the handshake request, API key header included, and every frame, and at debug level close
+reasons. The SDK cannot filter another crate's records, so keep `tungstenite` and
+`tokio_tungstenite` below trace (for example `RUST_LOG=debug,tungstenite=info,tokio_tungstenite=info`)
+whenever logs may leave the machine.
 
 ```rust
 // Returns false if another log backend already owns the process.
@@ -274,6 +283,7 @@ per-attempt timeouts and raw request extras.
 | `VoicePipeline` | `voice::VoicePipeline` (feature `voice`) |
 | `SandboxAgent` | `sandbox::SandboxAgent` (feature `sandbox`) |
 | `codex_tool(...)` | `extensions::codex::codex_tool(...)` |
+| `agents.extensions.a2a.A2AClient` | `extensions::a2a::A2AClient` (feature `a2a`) |
 
 ## Differences from Python
 

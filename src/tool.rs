@@ -695,7 +695,7 @@ fn type_id_of_val<T: 'static>(_: &T) -> std::any::TypeId {
 
 /// The default message sent to the model when a tool fails. It does not expose the error.
 pub fn default_tool_error_function<C>(_ctx: &RunContext<C>, _error: &AgentsError) -> String {
-    "An error occurred while running the tool. Please try again.".to_string()
+    "An error occurred while running the tool.".to_string()
 }
 
 /// Default model-visible message when a tool call is rejected by a reviewer.
@@ -771,8 +771,11 @@ pub struct FunctionTool<C> {
     /// Whether this tool came from `codex_tool`. Mirrors `FunctionTool._is_codex_tool`; the
     /// agent uses it to fail fast on two Codex tools sharing a name.
     pub(crate) is_codex_tool: bool,
-    invoke: InvokeFn<C>,
+    pub(crate) invoke: InvokeFn<C>,
     pub(crate) is_agent_tool: bool,
+    /// For an agent tool with its own run config, that config's
+    /// `run_handoff_input_guardrails`; `None` when the nested run uses the caller's config.
+    pub(crate) agent_tool_handoff_guardrails: Option<bool>,
     pub(crate) mcp_server_name: Option<String>,
     /// The annotations the MCP server declared for this tool, captured when it was converted.
     pub(crate) mcp_annotations: Option<Value>,
@@ -784,10 +787,39 @@ pub struct FunctionTool<C> {
     /// name, index in the agent's server list)`. Persisted per call so an approved call can only
     /// resume on the recipient it was approved for. Mirrors `FunctionTool._mcp_tool_binding`.
     pub(crate) mcp_tool_binding: Option<(String, String, Option<usize>)>,
+    /// For an MCP tool: the server and the definition it was converted from, so the consuming
+    /// agent's `tool_needs_approval` policy can be bound to a tool converted elsewhere.
+    #[cfg(feature = "mcp")]
+    pub(crate) mcp_source: Option<(Arc<dyn crate::mcp::MCPServer>, crate::mcp::MCPTool)>,
+    /// The digest of the MCP tool definition an agent's approval policy was bound to. A call of
+    /// such a tool is sent once, and only while the server still lists that definition.
+    pub(crate) mcp_approval_digest: Option<String>,
     /// Explicit origin metadata for items this tool produces; see [`FunctionTool::tool_origin`].
     pub(crate) tool_origin: Option<ToolOrigin>,
     pub(crate) namespace: Option<String>,
     pub(crate) namespace_description: Option<String>,
+    /// For a tool made by `Agent::as_tool`: the names of every agent its runs can reach (the
+    /// wrapped agent, its handoffs and their own agent tools). A restored approval may belong to
+    /// any of them. Python finds them by walking the agents the tools hold.
+    pub(crate) agent_tool_graph: Arc<Vec<String>>,
+}
+
+#[cfg(feature = "realtime")]
+impl<C> FunctionTool<C> {
+    /// Whether `other` is the same policy-bound local MCP recipient: the same server instance,
+    /// listing the same tool under the same definition.
+    pub(crate) fn same_mcp_recipient(&self, other: &Self) -> bool {
+        #[cfg(feature = "mcp")]
+        let same_server = match (&self.mcp_source, &other.mcp_source) {
+            (Some((a, _)), Some((b, _))) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        #[cfg(not(feature = "mcp"))]
+        let same_server = false;
+        same_server
+            && self.mcp_tool_binding == other.mcp_tool_binding
+            && self.mcp_approval_digest == other.mcp_approval_digest
+    }
 }
 
 impl<C> Clone for FunctionTool<C> {
@@ -819,13 +851,18 @@ impl<C> Clone for FunctionTool<C> {
             is_codex_tool: self.is_codex_tool,
             invoke: self.invoke.clone(),
             is_agent_tool: self.is_agent_tool,
+            agent_tool_handoff_guardrails: self.agent_tool_handoff_guardrails,
             mcp_server_name: self.mcp_server_name.clone(),
             mcp_annotations: self.mcp_annotations.clone(),
             resumes_registered_capability: self.resumes_registered_capability,
             mcp_tool_binding: self.mcp_tool_binding.clone(),
+            #[cfg(feature = "mcp")]
+            mcp_source: self.mcp_source.clone(),
+            mcp_approval_digest: self.mcp_approval_digest.clone(),
             tool_origin: self.tool_origin.clone(),
             namespace: self.namespace.clone(),
             namespace_description: self.namespace_description.clone(),
+            agent_tool_graph: self.agent_tool_graph.clone(),
         }
     }
 }
@@ -1224,10 +1261,14 @@ impl<C: Send + Sync + 'static> FunctionTool<C> {
             timeout_error_function: None,
             invoke,
             is_agent_tool: false,
+            agent_tool_handoff_guardrails: None,
             mcp_server_name: None,
             mcp_annotations: None,
             resumes_registered_capability: false,
             mcp_tool_binding: None,
+            #[cfg(feature = "mcp")]
+            mcp_source: None,
+            mcp_approval_digest: None,
             tool_origin: None,
             allowed_callers: None,
             custom_data_extractor: None,
@@ -1239,6 +1280,7 @@ impl<C: Send + Sync + 'static> FunctionTool<C> {
             is_codex_tool: false,
             namespace: None,
             namespace_description: None,
+            agent_tool_graph: Arc::default(),
         }
     }
 

@@ -1658,6 +1658,19 @@ impl SandboxSession for E2BSandboxSession {
         self.download_at(&resolved, None).await
     }
 
+    /// An availability check reads one byte instead of downloading the whole file, unless it
+    /// reads as an explicit user. Mirrors the backend's Python `_read_for_availability`.
+    async fn read_for_availability(
+        &self,
+        path: &str,
+        user: Option<&crate::sandbox::types::User>,
+    ) -> SandboxResult<Vec<u8>> {
+        match user {
+            Some(_) => self.read_file_as(path, user).await,
+            None => self.read_bounded(path, 1).await,
+        }
+    }
+
     async fn read_bounded_unchecked(&self, path: &str, max_bytes: usize) -> SandboxResult<Vec<u8>> {
         if max_bytes == 0 {
             return Err(bounded_read_zero());
@@ -1972,6 +1985,9 @@ impl SandboxSession for E2BSandboxSession {
             return self.restore_native_snapshot(&snapshot_id).await;
         }
         crate::sandbox::archive::validate_hydrate_archive(archive)?;
+        // Restored files never regain setuid or setgid in the backend.
+        let prepared = crate::sandbox::archive::prepare_tar_bytes_for_hydration(archive)?;
+        let archive: &[u8] = &prepared;
         let root = self.manifest.root().to_string();
         let archive_path = self.resolve_internal_path(&provider_scratch_path(&format!(
             "{}.tar.gz",

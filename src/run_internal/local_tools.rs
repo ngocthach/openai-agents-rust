@@ -9,7 +9,7 @@ use super::tools::{
     Signal, ToolBatchFailure, ToolEnv, ToolExecResult, execute_function_tools,
     format_tool_error_for, post_invoke_wait,
 };
-use crate::editor::{ApplyPatchOperationType, ApplyPatchStatus};
+use crate::editor::{ApplyPatchOperation, ApplyPatchOperationType, ApplyPatchStatus};
 use crate::error::{AgentsError, Result};
 use crate::items::{FunctionCall, ToolApprovalItem};
 use crate::run_config::ToolErrorKind;
@@ -559,6 +559,7 @@ async fn run_computer<C: Send + Sync + 'static>(
         .map(Value::to_string);
     let span = tool_span(env, "computer", input);
     span.start();
+    let _cancelled = super::tools::CancelledFunctionSpan(span.clone());
     let tool_enum = Tool::Computer(tool.clone());
     let fc = approval_call(&raw, tool.name(), String::new());
     let tool_ctx = ToolContext::from_call(env.ctx.clone(), &env.agent.name, &fc)
@@ -686,6 +687,7 @@ async fn run_shell<C: Send + Sync + 'static>(
 
     let span = tool_span(env, &tool.name, Some(action_json));
     span.start();
+    let _cancelled = super::tools::CancelledFunctionSpan(span.clone());
     let tool_enum = Tool::Shell(tool.clone());
     let tool_ctx = ToolContext::from_call(env.ctx.clone(), &env.agent.name, &fc)
         .with_agent(env.agent.clone())
@@ -869,7 +871,17 @@ async fn run_apply_patch<C: Send + Sync + 'static>(
         ));
     }
     let operations = parse_apply_patch_operations(&raw)?;
-    let ops_json = serde_json::to_string(&operations)?;
+    // The approval arguments and the span describe the edits; the call id is already the
+    // call's own.
+    let described: Vec<ApplyPatchOperation> = operations
+        .iter()
+        .cloned()
+        .map(|op| ApplyPatchOperation {
+            call_id: None,
+            ..op
+        })
+        .collect();
+    let ops_json = serde_json::to_string(&described)?;
     let fc = approval_call(&raw, &tool.name, ops_json.clone());
     // Once a decision lands for the call, the remaining operations are not checked: the
     // decision governs the whole call.
@@ -927,6 +939,7 @@ async fn run_apply_patch<C: Send + Sync + 'static>(
 
     let span = tool_span(env, &tool.name, Some(ops_json));
     span.start();
+    let _cancelled = super::tools::CancelledFunctionSpan(span.clone());
     let tool_enum = Tool::ApplyPatch(tool.clone());
     let tool_ctx = ToolContext::from_call(env.ctx.clone(), &env.agent.name, &fc)
         .with_agent(env.agent.clone())
@@ -934,8 +947,10 @@ async fn run_apply_patch<C: Send + Sync + 'static>(
     let run = async {
         start_hooks(env, &tool_ctx, &tool_enum).await?;
         let mut status = ApplyPatchStatus::Completed;
+        // What each operation reported. An operation that fails keeps the reports of the ones
+        // before it, which already changed the workspace, ahead of its error.
+        let mut outputs = Vec::new();
         let applied = async {
-            let mut outputs = Vec::new();
             for op in &operations {
                 let r = match op.op_type {
                     ApplyPatchOperationType::CreateFile => tool.editor.create_file(op).await?,
@@ -949,14 +964,16 @@ async fn run_apply_patch<C: Send + Sync + 'static>(
                     outputs.push(o);
                 }
             }
-            Ok::<_, AgentsError>(outputs.join("\n"))
+            Ok::<_, AgentsError>(())
         }
         .await;
         let output_text = match applied {
-            Ok(t) => t,
+            Ok(()) => outputs.join("\n"),
             Err(e) => {
                 status = ApplyPatchStatus::Failed;
-                let msg = e.to_string();
+                log_tool_error("Apply patch editor failed", &e.to_string());
+                outputs.push(e.to_string());
+                let msg = outputs.join("\n");
                 if let Some(s) = scope::current_span() {
                     record_local_tool_error(
                         &s,
@@ -965,7 +982,6 @@ async fn run_apply_patch<C: Send + Sync + 'static>(
                         env.config.trace_include_sensitive_data,
                     );
                 }
-                log_tool_error("Apply patch editor failed", &msg);
                 msg
             }
         };
@@ -1081,6 +1097,7 @@ async fn run_custom<C: Send + Sync + 'static>(
 
     let span = tool_span(env, &tool.name, Some(input.clone()));
     span.start();
+    let _cancelled = super::tools::CancelledFunctionSpan(span.clone());
     let tool_enum = Tool::Custom(tool.clone());
     let tool_ctx = ToolContext::from_call(env.ctx.clone(), &env.agent.name, &fc)
         .with_agent(env.agent.clone())

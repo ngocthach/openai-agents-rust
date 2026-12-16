@@ -76,9 +76,67 @@ pub fn gen_hex24() -> String {
     gen_hex32()[..24].to_string()
 }
 
+/// Escape, in rendered JSON, the characters that are invisible or reorder text: DEL and the C1
+/// controls, the Arabic letter mark, the left-to-right and right-to-left marks, the line and
+/// paragraph separators, and the bidirectional embedding, override and isolate controls. Other
+/// Unicode stays readable. Port of Python's `json_dumps`, which escapes the same set.
+///
+/// Every such character in JSON text sits inside a string, where `\uXXXX` means the same
+/// character, so the value parses back unchanged.
+pub(crate) fn escape_invisible_json(rendered: String) -> String {
+    fn escaped(c: char) -> bool {
+        matches!(
+            c,
+            '\u{7f}'..='\u{9f}'
+                | '\u{61c}'
+                | '\u{200e}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+    }
+    if !rendered.chars().any(escaped) {
+        return rendered;
+    }
+    let mut out = String::with_capacity(rendered.len() + 8);
+    for c in rendered.chars() {
+        if escaped(c) {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Python's `test_json_dumps_preserves_selected_escapes` and
+    /// `test_json_dumps_keeps_ordinary_unicode_and_literal_escapes`: the selected characters are
+    /// escaped as `json.dumps` escapes them, everything else stays as written, and the result
+    /// parses back to the same value.
+    #[test]
+    fn invisible_characters_are_escaped_and_other_unicode_is_kept() {
+        let selected: String = ('\u{7f}'..='\u{9f}')
+            .chain(['\u{61c}', '\u{200e}', '\u{200f}'])
+            .chain('\u{2028}'..='\u{202e}')
+            .chain('\u{2066}'..='\u{2069}')
+            .collect();
+        let value = serde_json::json!({ "text": selected });
+        let rendered = escape_invisible_json(value.to_string());
+        assert!(rendered.is_ascii(), "{rendered}");
+        assert!(rendered.contains(r"\u007f\u0080"), "{rendered}");
+        assert!(rendered.contains(r"\u061c\u200e\u200f\u2028"), "{rendered}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&rendered).unwrap(),
+            value
+        );
+
+        let ordinary = "Москва 東京 😀 می\u{200c}روم 👩\u{200d}💻~\u{a0}\u{61b}\u{61d}\u{200b}\u{2010}\u{2027}\u{202f}\u{2065}\u{206a}\u{d7ff}\u{e000}";
+        let value = serde_json::json!({ "text": ordinary });
+        assert_eq!(escape_invisible_json(value.to_string()), value.to_string());
+    }
 
     #[test]
     fn transforms_names() {

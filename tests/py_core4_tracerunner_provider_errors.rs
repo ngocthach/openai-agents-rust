@@ -496,3 +496,66 @@ async fn marked_model_timeout_cancellation_records_span_error() {
         "Model call timed out after 0.01 seconds."
     );
 }
+
+/// A failed model call's error can carry tool data from the request, so its log line keeps
+/// the detail out when either redaction flag is set, for each provider and mode.
+#[tokio::test]
+async fn model_call_error_logs_follow_model_and_tool_data_policies() {
+    use openai_agents_sdk::debug::{
+        reset_dont_log_model_data, reset_dont_log_tool_data, set_dont_log_model_data,
+        set_dont_log_tool_data,
+    };
+    let (_lock, _rec, _p) = recording().await;
+    support::capture_logs();
+    for responses in [false, true] {
+        for streamed in [false, true] {
+            for (model_redacted, tool_redacted) in [(false, true), (true, false), (false, false)] {
+                set_dont_log_model_data(model_redacted);
+                set_dont_log_tool_data(tool_redacted);
+                support::clear_logs();
+                let endpoint = start_model_endpoint(vec![ModelReply::Status(
+                    500,
+                    provider_error("private-provider-detail"),
+                )]);
+                let model: Box<dyn Model> = if responses {
+                    Box::new(responses_model(&endpoint.base_url))
+                } else {
+                    Box::new(chat_model(&endpoint.base_url))
+                };
+                let outcome: openai_agents_sdk::Result<()> = trace("test")
+                    .run(async {
+                        if streamed {
+                            let mut stream = model
+                                .stream_response(request(ModelTracing::Enabled))
+                                .await?;
+                            while let Some(event) = stream.next().await {
+                                event?;
+                            }
+                        } else {
+                            model.get_response(request(ModelTracing::Enabled)).await?;
+                        }
+                        Ok(())
+                    })
+                    .await;
+                assert!(outcome.is_err());
+                let logs = support::logged_text();
+                let case = format!(
+                    "responses={responses} streamed={streamed} model={model_redacted} tool={tool_redacted}"
+                );
+                let message = if streamed {
+                    "Error streaming response"
+                } else {
+                    "Error getting response"
+                };
+                assert!(logs.contains(message), "{case}: {logs}");
+                assert_eq!(
+                    logs.contains("private-provider-detail"),
+                    !(model_redacted || tool_redacted),
+                    "{case}: {logs}"
+                );
+            }
+        }
+    }
+    reset_dont_log_model_data();
+    reset_dont_log_tool_data();
+}

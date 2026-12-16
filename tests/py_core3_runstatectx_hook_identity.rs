@@ -11,6 +11,9 @@
 //!   they distinguish hook classes by Python type name and dataclass-ness. Rust hook identity
 //!   records only that a hook is present, so the discriminators do not exist.
 
+mod legacy_approval_snapshot;
+use legacy_approval_snapshot::encode_legacy_approval_defaults;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -306,6 +309,7 @@ async fn legacy_identity_case(unique: bool, version: &str) {
         payload["$schemaVersion"],
         openai_agents_sdk::run_state::CURRENT_SCHEMA_VERSION
     );
+    encode_legacy_approval_defaults(&mut payload);
     payload["$schemaVersion"] = json!(version);
 
     let graph = build_graph(&effects, &Layout::new(true, unique));
@@ -361,6 +365,7 @@ async fn legacy_root_priority_does_not_depend_on_hook_state() {
     let graph = build_graph(&effects, &layout);
     let first = first_run(&graph, false).await;
     let mut payload = first.state.to_json().unwrap();
+    encode_legacy_approval_defaults(&mut payload);
     payload["$schemaVersion"] = json!("1.18");
 
     let mut layout = Layout::new(true, false);
@@ -396,6 +401,7 @@ async fn legacy_single_hook_duplicate_group_preserves_presence_order() {
         json!({"name": "sub", "identity": "sub#2"})
     );
     let mut payload = payload;
+    encode_legacy_approval_defaults(&mut payload);
     payload["$schemaVersion"] = json!("1.18");
 
     let mut layout = Layout::new(true, false);
@@ -430,6 +436,7 @@ async fn legacy_hook_order_is_preserved_by_handoff_description() {
         json!({"name": "sub", "identity": "sub#2"})
     );
     let mut payload = payload;
+    encode_legacy_approval_defaults(&mut payload);
     payload["$schemaVersion"] = json!("1.18");
 
     let graph = build_graph(&effects, &configure(true));

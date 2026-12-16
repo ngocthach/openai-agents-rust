@@ -6,8 +6,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as B64_STANDARD;
 use hkdf::Hkdf;
 use rand::RngCore;
 use serde_json::{Value, json};
@@ -35,27 +33,6 @@ fn now_seconds() -> u64 {
         .unwrap_or(0)
 }
 
-/// Decode a base64 key the way Python's `base64.urlsafe_b64decode` does.
-///
-/// That function only *translates* `-` to `+` and `_` to `/` and then calls `b64decode` with
-/// `validate=False`, so it still accepts standard-alphabet `+` and `/` and silently discards
-/// bytes outside the alphabet, such as a trailing newline from an environment-mounted secret.
-/// Padding is still required. Reproducing exactly this matters: a key from
-/// `openssl rand -base64 32` usually contains `+` or `/`, and a stricter decoder would fall
-/// back to the raw string bytes and derive a different key than Python.
-fn decode_base64_key(encryption_key: &str) -> Option<Vec<u8>> {
-    let normalized: String = encryption_key
-        .chars()
-        .map(|c| match c {
-            '-' => '+',
-            '_' => '/',
-            other => other,
-        })
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '+' || *c == '/' || *c == '=')
-        .collect();
-    B64_STANDARD.decode(normalized).ok()
-}
-
 /// Raw key material for HKDF: a base64 32-byte key, or the raw string bytes.
 fn master_key_bytes(encryption_key: &str) -> Result<Vec<u8>> {
     if encryption_key.is_empty() {
@@ -63,7 +40,7 @@ fn master_key_bytes(encryption_key: &str) -> Result<Vec<u8>> {
             "encryption_key not set; required for EncryptedSession",
         ));
     }
-    if let Some(decoded) = decode_base64_key(encryption_key)
+    if let Some(decoded) = super::fernet::urlsafe_b64decode(encryption_key)
         && decoded.len() == 32
     {
         return Ok(decoded);
@@ -309,6 +286,11 @@ impl EncryptedSession {
             let Some(payload) = item.as_value().get("payload").and_then(Value::as_str) else {
                 return false;
             };
+            // Python's expiry check reads the token as ASCII text, so it never prunes a payload
+            // with other characters, even one the lenient decoder can authenticate.
+            if !payload.is_ascii() {
+                return false;
+            }
             cipher
                 .extract_timestamp(payload)
                 .is_ok_and(|created_at| created_at < expired_before)
@@ -633,7 +615,8 @@ impl Session for EncryptedSession {
 
 #[cfg(test)]
 mod tests {
-    use base64::engine::general_purpose::URL_SAFE as B64_URL_TEST;
+    use base64::Engine;
+    use base64::engine::general_purpose::{STANDARD as B64_STANDARD, URL_SAFE as B64_URL_TEST};
 
     use super::super::InMemorySession;
     use super::*;

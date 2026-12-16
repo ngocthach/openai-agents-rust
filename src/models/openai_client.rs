@@ -445,6 +445,25 @@ impl OpenAIClient {
         extra_headers: Option<&HashMap<String, String>>,
         extra_query: Option<&HashMap<String, String>>,
     ) -> Result<(Value, Option<String>)> {
+        self.post_json_or(path, body, extra_headers, extra_query, || {
+            AgentsError::other(format!(
+                "Expected a JSON response from {path}, but the server returned an event stream."
+            ))
+        })
+        .await
+    }
+
+    /// [`post_json`](Self::post_json), failing with `event_stream_error` when the server answers
+    /// with an event stream instead of JSON. The stream is closed unread, so none of its
+    /// content reaches the error.
+    pub(crate) async fn post_json_or(
+        &self,
+        path: &str,
+        body: &Value,
+        extra_headers: Option<&HashMap<String, String>>,
+        extra_query: Option<&HashMap<String, String>>,
+        event_stream_error: impl FnOnce() -> AgentsError,
+    ) -> Result<(Value, Option<String>)> {
         let url = self.url_with_query(path, extra_query);
         let payload = serde_json::to_vec(body)?;
         let mut headers = self.headers(extra_headers)?;
@@ -453,6 +472,20 @@ impl OpenAIClient {
             .await?;
         let req = self.http.post(url).headers(headers).body(payload);
         let (resp, request_id) = Self::check(req.send().await?).await?;
+        let event_stream = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("text/event-stream")
+            });
+        if event_stream {
+            drop(resp);
+            return Err(event_stream_error());
+        }
         let value = resp.json::<Value>().await?;
         Ok((value, request_id))
     }

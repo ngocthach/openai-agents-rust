@@ -1026,3 +1026,30 @@ async fn apply_manifest_raises_on_chgrp_failure() {
             .any(|call| call.first().map(String::as_str) == Some("chmod"))
     );
 }
+
+/// Python's `test_local_import_rejects_nonregular_file_on_open` (`LocalFile`): a named pipe is
+/// refused as soon as it is opened, instead of blocking the import while it waits for a writer.
+#[tokio::test]
+async fn local_file_rejects_a_named_pipe_without_blocking() {
+    let scratch = Scratch::new();
+    let fifo = scratch.path("source.txt");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo runs");
+    assert!(status.success());
+    let session = RecordingSession::new();
+
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        Entry::local_file(&fifo).apply_confined(&session, "/workspace/imported", &scratch.root),
+    )
+    .await
+    .expect("the import did not wait on the pipe")
+    .expect_err("a named pipe is not a regular file");
+
+    assert_eq!(error.code, ErrorCode::LocalFileReadError);
+    assert_eq!(context(&error, "reason"), "path_changed_during_copy");
+    assert_eq!(context(&error, "child"), "source.txt");
+    assert!(session.writes().is_empty());
+}

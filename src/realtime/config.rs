@@ -18,7 +18,7 @@ pub const DEFAULT_REALTIME_MODEL: &str = "gpt-realtime-2.1";
 pub const DEFAULT_REALTIME_VOICE: &str = "ash";
 
 /// Default transcription model for input audio.
-pub const DEFAULT_INPUT_AUDIO_TRANSCRIPTION_MODEL: &str = "gpt-4o-mini-transcribe";
+pub const DEFAULT_INPUT_AUDIO_TRANSCRIPTION_MODEL: &str = "gpt-live-transcribe";
 
 /// Default number of characters accumulated before output guardrails run.
 pub const DEFAULT_DEBOUNCE_TEXT_LENGTH: usize = 100;
