@@ -5,7 +5,7 @@
 //! paths, authentication headers, bodies and response parsing without a network or a real key.
 #![cfg(feature = "sandbox")]
 
-#[path = "py_sandbox_support/mod.rs"]
+#[path = "sandbox_support/mod.rs"]
 mod support;
 
 use std::collections::HashMap;

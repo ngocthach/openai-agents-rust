@@ -1,12 +1,12 @@
 //! A failed or incomplete model response still consumed tokens. The run counts them, with every
 //! retried attempt, whether the turn then succeeds or fails.
 
-mod py_models_retry_support;
+mod models_retry_support;
 
+use models_retry_support::*;
 use openai_agents_sdk::models::response_terminal::response_terminal_failure_error;
 use openai_agents_sdk::retry::RetryPolicy;
 use openai_agents_sdk::usage::Usage;
-use py_models_retry_support::*;
 use serde_json::{Value, json};
 
 fn usage_json(input: u64, output: u64) -> Value {

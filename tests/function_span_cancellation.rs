@@ -1,7 +1,7 @@
 //! A function call dropped before it finishes — its run was cancelled — still ends its span,
 //! marked cancelled, so the span is exported like any other.
 
-#[path = "py_core4_tracerunner_support/mod.rs"]
+#[path = "traced_run_support/mod.rs"]
 mod support;
 
 use std::sync::Arc;

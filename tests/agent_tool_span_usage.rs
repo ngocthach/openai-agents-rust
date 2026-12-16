@@ -2,7 +2,7 @@
 //! usage accumulator, so a nested run's spans leave out what a parallel sibling run added
 //! meanwhile, while the caller's spans still count every nested run.
 
-#[path = "py_core4_tracerunner_support/mod.rs"]
+#[path = "traced_run_support/mod.rs"]
 mod support;
 
 use std::collections::BTreeMap;

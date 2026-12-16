@@ -8,7 +8,7 @@
 
 #![cfg(feature = "sandbox")]
 
-#[path = "py_sandbox_support/mod.rs"]
+#[path = "sandbox_support/mod.rs"]
 mod support;
 
 use std::collections::HashMap;

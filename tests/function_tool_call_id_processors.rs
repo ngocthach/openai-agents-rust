@@ -1,7 +1,7 @@
 //! Trace processors can opt in to the model's call ID of each function tool the runner runs,
 //! without the ID entering the span or its export.
 
-#[path = "py_core4_tracerunner_support/mod.rs"]
+#[path = "traced_run_support/mod.rs"]
 mod support;
 
 use std::collections::BTreeMap;

@@ -16,7 +16,7 @@ use openai_agents_sdk::realtime::{
 use openai_agents_sdk::tracing::{DefaultTraceProvider, reset_trace_provider, set_trace_provider};
 use serde_json::{Value, json};
 
-#[path = "py_realtime_support/mod.rs"]
+#[path = "realtime_support/mod.rs"]
 mod support;
 use support::*;
 

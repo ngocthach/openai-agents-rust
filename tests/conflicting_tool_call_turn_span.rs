@@ -2,7 +2,7 @@
 //! marks the turn that received it, without marking the agent span or running the conflicting
 //! call. Identical repeats of one call still run once.
 
-#[path = "py_core4_tracerunner_support/mod.rs"]
+#[path = "traced_run_support/mod.rs"]
 mod support;
 
 use std::sync::{Arc, Mutex};

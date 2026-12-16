@@ -188,7 +188,7 @@ Known gaps (Python behaviour not reproduced):
   `process_input` rewrite. The result now reports the rewritten history in those cases, as Python's
   `original_input = filtered.input_history` / `nested.input_history` / `prepared_sandbox.input`, so
   `to_input_list()` replays the filtered or nested conversation rather than the raw stored history. Found by an
-  independent review of 0.24.3; pinned by `tests/py_parity_session_result_input.rs`.
+  independent review of 0.24.3; pinned by `tests/session_result_input.rs`.
 
 ## 0.24.3 (2026-11-03)
 
@@ -222,7 +222,7 @@ it in Python and as JSON here; the rebuilt-agent and JSON-restored resume differ
   renamed agent, the run resumes the state's original graph and runs its tools instead of failing with "Run state
   agent not found in agent map", as Python resumes the state's own agents. A JSON-restored state carries no agent and
   still resolves in the caller's graph only. Ported: Python's `memory-renamed` probe row
-  (`tests/py_core22_inmemory_resume.rs`).
+  (`tests/inmemory_resume.rs`).
 
 - Tests: the unix-local create-failure cases run inside one test. One of them lowers the process-wide
   `RLIMIT_FSIZE`, and when test output went to a large log file the harness could fail to print another test's result
@@ -241,7 +241,7 @@ Tests and documentation only; no library behaviour changed.
   in Python either. A probe of 28 configurations (same, rebuilt or renamed agent; JSON round trip; streamed or not;
   per-call or sticky; single agent or handoff target) re-prompted 0 times, because Python resumes the state's own
   current agent and only re-binds owners for context-converted or JSON-restored decisions. Rust already gives the same
-  outcome; `tests/py_core22_inmemory_resume.rs` pins 24 of those rows (`plans/reports/py-test-parity-core22.md`).
+  outcome; `tests/inmemory_resume.rs` pins 24 of those rows (`plans/reports/py-test-parity-core22.md`).
 - Live `docker-removal` test for immutable files: the privileged host side sets `chattr +i` on a file inside the
   sandbox container; recursive removal through the service fails with `EPERM` and leaves the file intact, a
   single-file `rm` fails inside the sandbox as in Python, and removal succeeds after `chattr -i` (OrbStack, 5/5 live
@@ -435,7 +435,7 @@ Closes the largest known gap from 0.19.0. 14 more parity cases ported. Measured 
   Rust-only `rust` key.
 - A closure is not part of the fingerprint: two tools that differ only in their body still share decisions, and so do
   clones of one agent (Python tells them apart by object identity).
-- Ports 14 more cases of `test_agent_scoped_approvals.py` (`tests/py_core18_approval_fingerprint.rs`); notes in
+- Ports 14 more cases of `test_agent_scoped_approvals.py` (`tests/approval_fingerprint.rs`); notes in
   `plans/reports/py-test-parity-core18-approval-fingerprint.md`.
 
 Breaking changes: `RunState` gained a public field, so a struct literal without `..Default::default()` no longer
@@ -840,7 +840,7 @@ except for second and later same-named agents); a persisted "always approve" for
 written by an earlier version is no longer honoured; a dynamic approval rule is not consulted for calls with an
 integer for a float parameter, an absent nested property or a value the schema check cannot confirm (they
 pause for manual approval first); the `name()` text of generic output schemas changed; the existing assertion
-in `py_core3_runstatectx_hook_identity` now expects `sub#2`.
+in `run_context_hook_identity` now expects `sub#2`.
 
 Known gaps (real differences, not Python-only mechanics): the Docker removal service (148 cases) is a root
 host-side helper with no Rust equivalent; Rust cannot detect a custom `Deserialize`, so a dynamic approval rule
@@ -945,7 +945,7 @@ reported earlier does not exist: Rust and Python pass the flag in the same place
 Corrects the 0.9.0 parity count and ports the last cases. The 0.9.0 entry said 69 cases were not ported;
 that came from a ledger merge in which a stale per-area row overwrote a newer one. The true figure was 7,
 all in `test_openai_responses_compaction_session.py`, and they are now ported
-(`tests/py_core6_final7_compaction.rs`). Measured state: 12,641 Python test cases, 8,036 ported, 604 covered,
+(`tests/compaction_expired_rollback.rs`). Measured state: 12,641 Python test cases, 8,036 ported, 604 covered,
 4,001 Python-only with a recorded reason, 0 not ported, 0 unaccounted. The library code is unchanged from
 0.9.0.
 
@@ -957,7 +957,7 @@ tar); tar `--no-wildcards` differs; live-session `concurrency_limits` differ.
 
 Burns down the measured parity gap. The Python suite's 12,641 test cases are now all classified
 (`plans/reports/py-test-parity-ledger.md`): 7,981 ported, 604 covered by existing Rust tests, 3,987
-Python-only with a recorded reason, 69 not ported, 0 unaccounted. New tests live in `tests/py_core6_*.rs`;
+Python-only with a recorded reason, 69 not ported, 0 unaccounted. New tests live in `tests/`;
 per-area notes are in `plans/reports/py-test-parity-core6-*.md`. No live model call was made: wire formats
 are checked against mock servers only.
 

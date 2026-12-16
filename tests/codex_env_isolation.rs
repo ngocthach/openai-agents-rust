@@ -15,7 +15,7 @@ use serde_json::json;
 
 fn fake_codex() -> String {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/py_codex_support/fake_codex.sh")
+        .join("tests/codex_support/fake_codex.sh")
         .to_string_lossy()
         .into_owned()
 }
