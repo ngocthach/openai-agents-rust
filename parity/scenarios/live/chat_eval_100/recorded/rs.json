@@ -1,0 +1,1234 @@
+{
+  "scenario": "chat_eval_100",
+  "sdk": "rs",
+  "model": "gpt-6-luna",
+  "error": null,
+  "answers": [
+    {
+      "id": "w01",
+      "error": null,
+      "final_output": "Tokyo is sunny and 21°C.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Tokyo"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w02",
+      "error": null,
+      "final_output": "It’s sunny in Paris today, with a temperature of 23°C.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Paris"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w03",
+      "error": null,
+      "final_output": "No—London is sunny, but it’s 5°C, so it’s quite cold.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "London"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w04",
+      "error": null,
+      "final_output": "It’s currently 16°C in Berlin.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Berlin"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w05",
+      "error": null,
+      "final_output": "Madrid is sunny, with a temperature of 5°C.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Madrid"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w06",
+      "error": null,
+      "final_output": "It’s sunny in Rome, 15°C.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Rome"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w07",
+      "error": null,
+      "final_output": "It’s sunny in Lisbon today, with a temperature of 27°C.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Lisbon"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w08",
+      "error": null,
+      "final_output": "Yes—Vienna is sunny and 21°C right now, which is fairly warm.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Vienna"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w09",
+      "error": null,
+      "final_output": "It’s currently 24°C in Prague.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Prague"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w10",
+      "error": null,
+      "final_output": "Warsaw: sunny, 16°C.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Warsaw"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w11",
+      "error": null,
+      "final_output": "It’s sunny in Oslo, 25°C.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Oslo"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w12",
+      "error": null,
+      "final_output": "It’s sunny in Stockholm today, around 10°C.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Stockholm"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w13",
+      "error": null,
+      "final_output": "No—Helsinki is sunny but only 10°C, so it’s fairly cool.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Helsinki"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w14",
+      "error": null,
+      "final_output": "It’s currently 18°C in Dublin.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Dublin"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w15",
+      "error": null,
+      "final_output": "Athens is sunny and 23°C.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Athens"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w16",
+      "error": null,
+      "final_output": "Cairo is sunny, 6°C.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Cairo"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w17",
+      "error": null,
+      "final_output": "It’s sunny in Nairobi today, around 20°C.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Nairobi"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w18",
+      "error": null,
+      "final_output": "It’s sunny in Lagos, but at 14°C it’s more cool than warm.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Lagos"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w19",
+      "error": null,
+      "final_output": "It’s currently 15°C in Mumbai.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Mumbai"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w20",
+      "error": null,
+      "final_output": "Delhi: Sunny, 23°C.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Delhi"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w21",
+      "error": null,
+      "final_output": "It’s sunny in Bangkok, 13°C.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Bangkok"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w22",
+      "error": null,
+      "final_output": "It’s sunny in Hanoi today, around 7°C.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Hanoi"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w23",
+      "error": null,
+      "final_output": "No—Seoul is sunny, but it’s 7°C, so it’s chilly.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Seoul"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w24",
+      "error": null,
+      "final_output": "It’s currently 8°C in Beijing.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Beijing"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w25",
+      "error": null,
+      "final_output": "Sydney: sunny, 23°C.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Sydney"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w26",
+      "error": null,
+      "final_output": "It’s sunny in Toronto, 19°C.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Toronto"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w27",
+      "error": null,
+      "final_output": "Chicago is sunny today, with a temperature of 23°C.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Chicago"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w28",
+      "error": null,
+      "final_output": "Yes—Denver is sunny and 24°C (75°F), so it’s warm.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Denver"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w29",
+      "error": null,
+      "final_output": "It’s currently 16°C (61°F) in Boston.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Boston"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w30",
+      "error": null,
+      "final_output": "Miami: sunny, 5°C.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Miami"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w31",
+      "error": null,
+      "final_output": "It’s sunny in Lima, 24°C.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Lima"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w32",
+      "error": null,
+      "final_output": "It’s sunny in Bogotá today, around 16°C.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Bogota"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w33",
+      "error": null,
+      "final_output": "No—it's sunny but cool in Santiago right now, around 9°C (48°F).",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Santiago"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w34",
+      "error": null,
+      "final_output": "It’s currently 28°C in Havana.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Havana"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "w35",
+      "error": null,
+      "final_output": "Reykjavik is sunny, 6°C.",
+      "tool_calls": [
+        {
+          "name": "get_weather",
+          "arguments": {
+            "city": "Reykjavik"
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m01",
+      "error": null,
+      "final_output": "37 × 41 = 1517.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 37,
+            "b": 41
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m02",
+      "error": null,
+      "final_output": "156",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 12,
+            "b": 13
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m03",
+      "error": null,
+      "final_output": "1000",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 125,
+            "b": 8
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m04",
+      "error": null,
+      "final_output": "99 × 99 = 9,801.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 99,
+            "b": 99
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m05",
+      "error": null,
+      "final_output": "64 × 27 = 1,728.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 64,
+            "b": 27
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m06",
+      "error": null,
+      "final_output": "318 × 7 = 2,226.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 318,
+            "b": 7
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m07",
+      "error": null,
+      "final_output": "45 × 45 = 2,025.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 45,
+            "b": 45
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m08",
+      "error": null,
+      "final_output": "250 × 16 = 4,000",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 250,
+            "b": 16
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m09",
+      "error": null,
+      "final_output": "73 × 19 = **1,387**.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 73,
+            "b": 19
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m10",
+      "error": null,
+      "final_output": "968",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 88,
+            "b": 11
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m11",
+      "error": null,
+      "final_output": "456 × 3 = 1,368.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 456,
+            "b": 3
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m12",
+      "error": null,
+      "final_output": "21 × 34 = 714.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 21,
+            "b": 34
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m13",
+      "error": null,
+      "final_output": "17 × 23 = 391.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 17,
+            "b": 23
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m14",
+      "error": null,
+      "final_output": "144 × 12 = 1,728.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 144,
+            "b": 12
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m15",
+      "error": null,
+      "final_output": "303 × 9 = 2,727.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 303,
+            "b": 9
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m16",
+      "error": null,
+      "final_output": "55 × 66 = **3,630**.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 55,
+            "b": 66
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m17",
+      "error": null,
+      "final_output": "81 × 79 = 6,399.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 81,
+            "b": 79
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m18",
+      "error": null,
+      "final_output": "1110",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 222,
+            "b": 5
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m19",
+      "error": null,
+      "final_output": "36 × 48 = 1,728.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 36,
+            "b": 48
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m20",
+      "error": null,
+      "final_output": "361",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 19,
+            "b": 19
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m21",
+      "error": null,
+      "final_output": "512 × 4 = 2,048.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 512,
+            "b": 4
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m22",
+      "error": null,
+      "final_output": "67 × 89 = 5,963.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 67,
+            "b": 89
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m23",
+      "error": null,
+      "final_output": "14 × 15 = 210.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 14,
+            "b": 15
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m24",
+      "error": null,
+      "final_output": "707 × 6 = 4,242.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 707,
+            "b": 6
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m25",
+      "error": null,
+      "final_output": "28 × 31 = 868.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 28,
+            "b": 31
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m26",
+      "error": null,
+      "final_output": "93 × 47 = 4,371.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 93,
+            "b": 47
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m27",
+      "error": null,
+      "final_output": "160 × 25 = 4,000.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 160,
+            "b": 25
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m28",
+      "error": null,
+      "final_output": "11 × 111 = 1221.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 11,
+            "b": 111
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m29",
+      "error": null,
+      "final_output": "42 × 58 = **2,436**.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 42,
+            "b": 58
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m30",
+      "error": null,
+      "final_output": "4104",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 76,
+            "b": 54
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m31",
+      "error": null,
+      "final_output": "39 × 61 = 2,379.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 39,
+            "b": 61
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m32",
+      "error": null,
+      "final_output": "84 × 26 = 2,184.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 84,
+            "b": 26
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m33",
+      "error": null,
+      "final_output": "123 × 9 = 1107.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 123,
+            "b": 9
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m34",
+      "error": null,
+      "final_output": "57 × 77 = 4,389.",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 57,
+            "b": 77
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "m35",
+      "error": null,
+      "final_output": "9984",
+      "tool_calls": [
+        {
+          "name": "multiply",
+          "arguments": {
+            "a": 96,
+            "b": 104
+          }
+        }
+      ],
+      "requests": 2
+    },
+    {
+      "id": "f01",
+      "error": null,
+      "final_output": "Paris",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f02",
+      "error": null,
+      "final_output": "Tokyo",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f03",
+      "error": null,
+      "final_output": "Rome",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f04",
+      "error": null,
+      "final_output": "Hanoi",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f05",
+      "error": null,
+      "final_output": "Ottawa",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f06",
+      "error": null,
+      "final_output": "Canberra",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f07",
+      "error": null,
+      "final_output": "Mars",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f08",
+      "error": null,
+      "final_output": "Jupiter",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f09",
+      "error": null,
+      "final_output": "Carbon dioxide.",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f10",
+      "error": null,
+      "final_output": "Au",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f11",
+      "error": null,
+      "final_output": "Na",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f12",
+      "error": null,
+      "final_output": "7",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f13",
+      "error": null,
+      "final_output": "366",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f14",
+      "error": null,
+      "final_output": "6",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f15",
+      "error": null,
+      "final_output": "100",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f16",
+      "error": null,
+      "final_output": "Shakespeare",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f17",
+      "error": null,
+      "final_output": "Leonardo da Vinci.",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f18",
+      "error": null,
+      "final_output": "Pacific",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f19",
+      "error": null,
+      "final_output": "Nile",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f20",
+      "error": null,
+      "final_output": "Mount Everest",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f21",
+      "error": null,
+      "final_output": "9",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f22",
+      "error": null,
+      "final_output": "32",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f23",
+      "error": null,
+      "final_output": "Rust",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f24",
+      "error": null,
+      "final_output": "CPU stands for **central processing unit**.",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f25",
+      "error": null,
+      "final_output": "HTML stands for **HyperText Markup Language**.",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f26",
+      "error": null,
+      "final_output": "Hot",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f27",
+      "error": null,
+      "final_output": "Gracias.",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f28",
+      "error": null,
+      "final_output": "Bonjour.",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f29",
+      "error": null,
+      "final_output": "Green",
+      "tool_calls": [],
+      "requests": 1
+    },
+    {
+      "id": "f30",
+      "error": null,
+      "final_output": "60",
+      "tool_calls": [],
+      "requests": 1
+    }
+  ],
+  "elapsed_ms": 40304
+}

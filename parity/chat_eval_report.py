@@ -1,6 +1,9 @@
 """Grade the `chat_eval_100` live records of both SDKs the same way and compare them.
 
-    python3 parity/chat_eval_report.py [--out parity/out/live] [--report <file.md>]
+    python3 parity/chat_eval_report.py [--out parity/out/live | --records <dir>] [--all] [--report <file.md>]
+
+`--records parity/scenarios/live/chat_eval_100/recorded` grades the committed records of the run
+described in docs/chat-eval-python-vs-rust.md, with no API call; `--all` lists every question.
 
 A weather answer is right when the agent called `get_weather` once with the asked city and
 the reply states the temperature the tool returned; a multiplication answer when it called
@@ -70,13 +73,40 @@ def signature(answer: dict) -> str:
     )
 
 
+def check_grader(questions: list[dict]) -> None:
+    """Fail unless the grader rejects wrong answers and accepts a differently worded right one."""
+    by_id = {q["id"]: q for q in questions}
+    weather = [{"name": "get_weather", "arguments": {"city": "Tokyo"}}]
+    product = by_id["m01"]["product"]
+    multiply = [{"name": "multiply", "arguments": {"a": by_id["m01"]["a"], "b": by_id["m01"]["b"]}}]
+    wrong = [
+        ("w01", {"error": "boom"}),
+        ("w01", {"tool_calls": [], "final_output": "21"}),
+        ("w01", {"tool_calls": [{"name": "get_weather", "arguments": {"city": "Paris"}}], "final_output": "21"}),
+        ("w01", {"tool_calls": weather, "final_output": "It is sunny and 22 C."}),
+        ("w01", {"tool_calls": weather + weather, "final_output": "21"}),
+        ("m01", {"tool_calls": multiply, "final_output": str(product + 1)}),
+        ("m01", {"tool_calls": [], "final_output": str(product)}),
+        ("f01", {"tool_calls": weather, "final_output": by_id["f01"]["keyword"]}),
+        ("f01", {"tool_calls": [], "final_output": "I am not sure."}),
+    ]
+    for qid, answer in wrong:
+        ok, _ = grade(by_id[qid], answer)
+        assert not ok, f"grader accepted a wrong answer to {qid}: {answer}"
+    right = {"tool_calls": multiply, "final_output": f"The product is {product:,}."}
+    assert grade(by_id["m01"], right)[0], "grader rejected a right answer with a thousands separator"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", default=str(PARITY / "out" / "live"))
+    parser.add_argument("--records", help="folder holding py.json and rs.json")
+    parser.add_argument("--all", action="store_true", help="list every question")
     parser.add_argument("--report")
     args = parser.parse_args()
     questions = json.loads(QUESTIONS.read_text())
-    folder = Path(args.out) / "chat_eval_100"
+    check_grader(questions)
+    folder = Path(args.records) if args.records else Path(args.out) / "chat_eval_100"
     records = {sdk: json.loads((folder / f"{sdk}.json").read_text()) for sdk in ("py", "rs")}
     answers = {
         sdk: {a["id"]: a for a in record.get("answers", [])} for sdk, record in records.items()
@@ -140,12 +170,13 @@ def main() -> int:
     out("")
     differing = [r for r in rows if not (r["same_verdict"] and r["same_tools"] and r["same_requests"])]
     wrong = [r for r in rows if not (r["py_ok"] and r["rs_ok"])]
-    if differing or wrong:
-        out("## Questions where the SDKs differ or an answer is wrong")
+    listed = rows if args.all else differing + wrong
+    if listed:
+        out("## Every question" if args.all else "## Questions where the SDKs differ or an answer is wrong")
         out("")
         out("| id | question | Python | Rust |")
         out("|---|---|---|---|")
-        for r in {id(r): r for r in differing + wrong}.values():
+        for r in {id(r): r for r in listed}.values():
             def cell(side: str) -> str:
                 answer = r[side]
                 verdict = "right" if r[f"{side}_ok"] else f"wrong ({r[f'{side}_why']})"

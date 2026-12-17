@@ -297,6 +297,12 @@ per-attempt timeouts and raw request extras.
 
 Module-level notes live in `plans/reports/*-report.md`.
 
+Behaviour is checked against the Python SDK by a [parity harness](docs/parity-harness.md). It
+compares the exact requests both SDKs send, and runs live scenarios on the real API. In a live
+eval of 100 chats with one tool-using agent, both SDKs answered all 100 correctly, with the same
+tool calls and request counts on every question. The method, the raw records and an offline
+regrade command are in [docs/chat-eval-python-vs-rust.md](docs/chat-eval-python-vs-rust.md).
+
 ## Examples
 
 See [`examples/`](examples): `hello_world`, `tools`, `handoffs`, `structured_output`,
