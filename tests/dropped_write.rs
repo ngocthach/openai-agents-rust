@@ -22,6 +22,24 @@ use openai_agents_sdk::{
 use serde_json::Value;
 use tokio::sync::Notify;
 
+/// Decrement `counter` if it is above zero; `true` when it was. A compare-exchange loop, since
+/// newer toolchains deprecate `fetch_update`.
+fn take_one(counter: &AtomicUsize) -> bool {
+    let mut current = counter.load(Ordering::SeqCst);
+    while current > 0 {
+        match counter.compare_exchange_weak(
+            current,
+            current - 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+    false
+}
+
 /// A list session whose appends fail `failures` times, after the first `passes` have succeeded.
 /// The run saves its input before the model is called, so the first append is the input.
 #[derive(Debug)]
@@ -70,16 +88,8 @@ impl Session for FlakySession {
         self.inner.get_items(limit).await
     }
     async fn add_items(&self, items: Vec<InputItem>) -> AgentsResult<()> {
-        let passed = self
-            .passes
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok();
-        if !passed
-            && self
-                .failures
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok()
-        {
+        let passed = take_one(&self.passes);
+        if !passed && take_one(&self.failures) {
             self.failed.notify_one();
             return Err(AgentsError::other("disk full: secret-token-123"));
         }

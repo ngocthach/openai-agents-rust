@@ -132,7 +132,7 @@ async fn model_spans_follow_trace_include_sensitive_data() {
 
     let without = config_for(ModelTracing::EnabledWithoutData).await;
     assert!(without.get("metadata").is_none(), "{without}");
-    assert_eq!(without["base_url"], format!("{base_url}"));
+    assert_eq!(without["base_url"], base_url.to_string());
 
     let with = config_for(ModelTracing::Enabled).await;
     assert_eq!(with["metadata"]["user"], SECRET);

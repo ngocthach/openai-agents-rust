@@ -115,6 +115,8 @@ fn lens(writes: &Arc<Mutex<Vec<Vec<Value>>>>) -> Vec<usize> {
     writes.lock().unwrap().iter().map(Vec::len).collect()
 }
 
+// A test helper: the failure hands back the error and the paused state unboxed.
+#[allow(clippy::result_large_err)]
 async fn drive(
     agent: &Agent<()>,
     value: impl Into<openai_agents_sdk::items::RunInput>,

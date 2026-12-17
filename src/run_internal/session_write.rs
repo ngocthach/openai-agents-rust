@@ -134,8 +134,7 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                     .filter_map(|d| d.as_str().map(str::to_string))
                     .collect()
             });
-        let append;
-        match &before {
+        let append = match &before {
             None if !acknowledged => {
                 // No append has started. The record is already retained if this read fails.
                 let tail = session
@@ -146,7 +145,7 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                     .await?;
                 pending["before"] = json!(digests(&session, &tail));
                 self.pending_write = Some(pending.clone());
-                append = true;
+                true
             }
             _ => {
                 let before = before.unwrap_or_default();
@@ -190,9 +189,9 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                 {
                     return Err(unreconcilable());
                 }
-                append = !acknowledged && unchanged;
+                !acknowledged && unchanged
             }
-        }
+        };
         if append {
             // A caller that drops this run while the Session holds the append still has a
             // checkpoint that carries the write, so a resume reconciles it instead of

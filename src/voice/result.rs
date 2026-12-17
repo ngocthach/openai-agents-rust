@@ -574,8 +574,10 @@ fn join_chunks(
 /// Decode little-endian 16-bit PCM into the configured sample format.
 pub(crate) fn transform_audio_buffer(pcm: &[u8], format: AudioFormat) -> AudioData {
     let mut samples: Vec<i16> = pcm
-        .chunks_exact(2)
-        .map(|frame| i16::from_le_bytes([frame[0], frame[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|frame| i16::from_le_bytes(*frame))
         .collect();
     if !pcm.len().is_multiple_of(2) {
         // 16-bit samples need 2-byte alignment; pad an odd-length chunk safely.

@@ -71,16 +71,20 @@ fn read_wav(bytes: &[u8]) -> Wav {
 /// The frames decoded as little-endian 16-bit samples.
 fn wav_i16(wav: &Wav) -> Vec<i16> {
     wav.frames
-        .chunks_exact(2)
-        .map(|f| i16::from_le_bytes([f[0], f[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|f| i16::from_le_bytes(*f))
         .collect()
 }
 
 /// The frames decoded as little-endian 32-bit samples.
 fn wav_i32(wav: &Wav) -> Vec<i32> {
     wav.frames
-        .chunks_exact(4)
-        .map(|f| i32::from_le_bytes([f[0], f[1], f[2], f[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|f| i32::from_le_bytes(*f))
         .collect()
 }
 

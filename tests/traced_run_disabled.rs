@@ -494,8 +494,7 @@ async fn disabled_resume_does_not_inherit_caller_trace() {
                 caller_span
                     .clone()
                     .run(async {
-                        let trace_state_is_none;
-                        if streamed {
+                        let trace_state_is_none = if streamed {
                             let mut result = Runner::run_streamed_with_options(
                                 &agent,
                                 state.clone(),
@@ -508,8 +507,7 @@ async fn disabled_resume_does_not_inherit_caller_trace() {
                                 }
                             }
                             assert_eq!(result.final_output_text().as_deref(), Some("done"));
-                            trace_state_is_none =
-                                result.to_state().expect("state").trace_state.is_none();
+                            result.to_state().expect("state").trace_state.is_none()
                         } else {
                             let result = Runner::run_with_options(
                                 &agent,
@@ -519,8 +517,8 @@ async fn disabled_resume_does_not_inherit_caller_trace() {
                             .await
                             .unwrap();
                             assert_eq!(result.final_output_text().as_deref(), Some("done"));
-                            trace_state_is_none = result.to_state().trace_state.is_none();
-                        }
+                            result.to_state().trace_state.is_none()
+                        };
                         assert_current_trace(&caller);
                         assert_current_span(&caller_span);
                         assert!(trace_state_is_none, "streamed={streamed}");

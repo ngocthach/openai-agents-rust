@@ -750,10 +750,9 @@ fn simple_rebase_components(linkname: &str, root: &str) -> Option<Vec<String>> {
     let prefix = format!("/{}", root.trim_matches('/'));
     let rest = if target == prefix {
         String::new()
-    } else if let Some(rest) = target.strip_prefix(&format!("{prefix}/")) {
-        rest.trim_start_matches('/').to_string()
     } else {
-        return None;
+        let rest = target.strip_prefix(&format!("{prefix}/"))?;
+        rest.trim_start_matches('/').to_string()
     };
     // `/workspace/a.txt/` fails with ENOTDIR when `a.txt` is a file; dropping the separator
     // would turn it into a working link, so it is not a simple target.

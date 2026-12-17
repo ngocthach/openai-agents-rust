@@ -369,6 +369,9 @@ async fn run_input_guardrails<C: Send + Sync + 'static>(
 }
 
 /// Execute one function tool call.
+// The failure carries the full `AgentsError` back to the runner, once per failed call; boxing
+// it would add an allocation to every caller for no gain on the success path.
+#[allow(clippy::result_large_err)]
 pub(crate) async fn execute_function_tool<C: Send + Sync + 'static>(
     env: &ToolEnv<'_, C>,
     call: FunctionCall,
@@ -932,6 +935,8 @@ enum TaskEnd {
 /// `stop` is the sibling-category failure signal: when it fires the batch is wound down like a
 /// failed batch. `on_selected` runs as soon as the batch has selected its own failure, before
 /// its siblings are drained.
+// Same trade-off as `execute_function_tool`: one large failure per batch, unboxed.
+#[allow(clippy::result_large_err)]
 pub(crate) async fn execute_function_tools<C: Send + Sync + 'static>(
     env: &ToolEnv<'_, C>,
     runs: Vec<(FunctionCall, Arc<FunctionTool<C>>)>,

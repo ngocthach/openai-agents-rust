@@ -875,12 +875,23 @@ impl BatchTraceProcessor {
 
     /// Queue an item, or drop it with a warning when the queue is full.
     fn enqueue(&self, item: ExportItem) {
-        let accepted = self
-            .pending
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < self.max_queue_size).then_some(n + 1)
-            })
-            .is_ok();
+        // A compare-exchange loop rather than `fetch_update`, which newer toolchains deprecate
+        // in favour of `try_update`, a name the 1.89 MSRV does not have.
+        let mut current = self.pending.load(Ordering::SeqCst);
+        let accepted = loop {
+            if current >= self.max_queue_size {
+                break false;
+            }
+            match self.pending.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break true,
+                Err(observed) => current = observed,
+            }
+        };
         if !accepted {
             log::warn!(target: crate::logger::LOG_TARGET, "Queue is full, dropping trace item.");
             return;

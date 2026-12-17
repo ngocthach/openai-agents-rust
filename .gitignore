@@ -28,4 +28,4 @@ __pycache__/
 *.pyc
 .env
 parity/out/
-
+.idea/
