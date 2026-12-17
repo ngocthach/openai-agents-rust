@@ -1,5 +1,5 @@
 {
-  "$schemaVersion": "1.21",
+  "$schemaVersion": "1.26",
   "auto_previous_response_id": false,
   "context": {
     "approvals": {},
@@ -25,6 +25,7 @@
       "input_tokens_details": [
         {
           "cache_write_tokens": 0,
+          "cache_write_tokens_details": null,
           "cached_tokens": 0
         }
       ],
@@ -39,6 +40,7 @@
           "input_tokens": 10,
           "input_tokens_details": {
             "cache_write_tokens": 0,
+            "cache_write_tokens_details": null,
             "cached_tokens": 0
           },
           "output_tokens": 5,
@@ -51,6 +53,7 @@
           "input_tokens": 10,
           "input_tokens_details": {
             "cache_write_tokens": 0,
+            "cache_write_tokens_details": null,
             "cached_tokens": 0
           },
           "output_tokens": 5,
@@ -90,7 +93,7 @@
       },
       "raw_item": {
         "call_id": "call_rust_handoff_1",
-        "output": "{\"assistant\":\"Spanish Agent\"}",
+        "output": "{\"assistant\": \"Spanish Agent\"}",
         "type": "function_call_output"
       },
       "source_agent": {
@@ -151,6 +154,7 @@
       "input_tokens_details": [
         {
           "cache_write_tokens": 0,
+          "cache_write_tokens_details": null,
           "cached_tokens": 0
         }
       ],
@@ -184,6 +188,7 @@
         "input_tokens_details": [
           {
             "cache_write_tokens": 0,
+            "cache_write_tokens_details": null,
             "cached_tokens": 0
           }
         ],
@@ -221,6 +226,7 @@
         "input_tokens_details": [
           {
             "cache_write_tokens": 0,
+            "cache_write_tokens_details": null,
             "cached_tokens": 0
           }
         ],
@@ -249,11 +255,14 @@
   "previous_response_id": null,
   "reasoning_item_id_policy": null,
   "rust": {
+    "approval_capabilities": {},
     "final_output": "Hola, como estas?",
     "input_saved_to_session": false,
+    "model_input_start": 0,
     "nested_agent_tool_states": {},
     "pending_tool_processing": false,
     "server_conversation": {
+      "accepted_input_ids": [],
       "sent_item_fingerprints": [],
       "server_item_ids": [],
       "server_output_fingerprints": [],
@@ -262,7 +271,8 @@
     "server_input_sent": false,
     "server_sent_items": 0,
     "session_saved_items": 0,
-    "turn_start_index": 2
+    "turn_start_index": 2,
+    "withheld_output_call_ids": []
   },
   "session_items": [
     {
@@ -283,7 +293,7 @@
       },
       "raw_item": {
         "call_id": "call_rust_handoff_1",
-        "output": "{\"assistant\":\"Spanish Agent\"}",
+        "output": "{\"assistant\": \"Spanish Agent\"}",
         "type": "function_call_output"
       },
       "source_agent": {

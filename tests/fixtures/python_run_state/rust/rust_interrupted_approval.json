@@ -1,5 +1,5 @@
 {
-  "$schemaVersion": "1.21",
+  "$schemaVersion": "1.26",
   "auto_previous_response_id": false,
   "context": {
     "approvals": {},
@@ -25,6 +25,7 @@
       "input_tokens_details": [
         {
           "cache_write_tokens": 0,
+          "cache_write_tokens_details": null,
           "cached_tokens": 0
         }
       ],
@@ -39,6 +40,7 @@
           "input_tokens": 10,
           "input_tokens_details": {
             "cache_write_tokens": 0,
+            "cache_write_tokens_details": null,
             "cached_tokens": 0
           },
           "output_tokens": 5,
@@ -77,6 +79,9 @@
             "type": "function_call"
           },
           "tool_name": "delete_file",
+          "tool_origin": {
+            "type": "function"
+          },
           "type": "tool_approval_item"
         }
       ]
@@ -90,11 +95,15 @@
       "agent": {
         "name": "File Agent"
       },
+      "description": "Delete a file",
       "raw_item": {
         "arguments": "{\"path\":\"/tmp/report.txt\"}",
         "call_id": "call_rust_delete_1",
         "name": "delete_file",
         "type": "function_call"
+      },
+      "tool_origin": {
+        "type": "function"
       },
       "type": "tool_call_item"
     },
@@ -109,6 +118,9 @@
         "type": "function_call"
       },
       "tool_name": "delete_file",
+      "tool_origin": {
+        "type": "function"
+      },
       "type": "tool_approval_item"
     }
   ],
@@ -134,6 +146,7 @@
       "input_tokens_details": [
         {
           "cache_write_tokens": 0,
+          "cache_write_tokens_details": null,
           "cached_tokens": 0
         }
       ],
@@ -195,6 +208,9 @@
           "type": "function_call"
         },
         "tool_name": "delete_file",
+        "tool_origin": {
+          "type": "function"
+        },
         "type": "tool_approval_item"
       }
     ],
@@ -206,11 +222,15 @@
         "agent": {
           "name": "File Agent"
         },
+        "description": "Delete a file",
         "raw_item": {
           "arguments": "{\"path\":\"/tmp/report.txt\"}",
           "call_id": "call_rust_delete_1",
           "name": "delete_file",
           "type": "function_call"
+        },
+        "tool_origin": {
+          "type": "function"
         },
         "type": "tool_call_item"
       }
@@ -238,6 +258,7 @@
         "input_tokens_details": [
           {
             "cache_write_tokens": 0,
+            "cache_write_tokens_details": null,
             "cached_tokens": 0
           }
         ],
@@ -266,11 +287,20 @@
   "previous_response_id": null,
   "reasoning_item_id_policy": null,
   "rust": {
+    "approval_capabilities": {
+      "call_rust_delete_1": {
+        "agent": "File Agent",
+        "fingerprint": "4a407b739b219500e957d84f804ec9137a2e069954c3fbf906f0a3dbc3f6013b",
+        "tool_key": "delete_file"
+      }
+    },
     "final_output": null,
     "input_saved_to_session": false,
+    "model_input_start": 0,
     "nested_agent_tool_states": {},
     "pending_tool_processing": true,
     "server_conversation": {
+      "accepted_input_ids": [],
       "sent_item_fingerprints": [],
       "server_item_ids": [],
       "server_output_fingerprints": [],
@@ -279,18 +309,23 @@
     "server_input_sent": false,
     "server_sent_items": 0,
     "session_saved_items": 0,
-    "turn_start_index": 0
+    "turn_start_index": 0,
+    "withheld_output_call_ids": []
   },
   "session_items": [
     {
       "agent": {
         "name": "File Agent"
       },
+      "description": "Delete a file",
       "raw_item": {
         "arguments": "{\"path\":\"/tmp/report.txt\"}",
         "call_id": "call_rust_delete_1",
         "name": "delete_file",
         "type": "function_call"
+      },
+      "tool_origin": {
+        "type": "function"
       },
       "type": "tool_call_item"
     },
@@ -305,6 +340,9 @@
         "type": "function_call"
       },
       "tool_name": "delete_file",
+      "tool_origin": {
+        "type": "function"
+      },
       "type": "tool_approval_item"
     }
   ],
