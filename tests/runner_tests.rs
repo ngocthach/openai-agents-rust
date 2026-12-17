@@ -192,7 +192,7 @@ async fn handoff_switches_agents() {
     assert_eq!(first.handoffs[0].name, "transfer_to_history_tutor");
     let second = &model.calls()[1];
     let out = second.input.last().unwrap();
-    assert_eq!(out.0["output"], r#"{"assistant":"History Tutor"}"#);
+    assert_eq!(out.0["output"], r#"{"assistant": "History Tutor"}"#);
 }
 
 #[tokio::test]

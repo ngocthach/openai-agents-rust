@@ -9,7 +9,7 @@ use std::cmp::Reverse;
 
 use serde_json::{Map, Value, json};
 
-use crate::extensions::codex::py_json;
+use crate::py_json;
 
 /// Keys trimmed to fit the span budget, highest priority first. Port of `SPAN_TRIM_KEYS`.
 pub(crate) const SPAN_TRIM_KEYS: [&str; 8] = [

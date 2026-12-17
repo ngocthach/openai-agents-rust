@@ -253,7 +253,7 @@ async fn handoff_switches_agent_and_sends_session_update() {
         model.tool_outputs(),
         vec![(
             "call_h".to_string(),
-            r#"{"assistant":"Billing"}"#.to_string()
+            r#"{"assistant": "Billing"}"#.to_string()
         )]
     );
 

@@ -42,6 +42,7 @@ pub mod memory;
 pub mod model_settings;
 pub mod models;
 pub mod prompts;
+pub(crate) mod py_json;
 #[cfg(feature = "realtime")]
 pub mod realtime;
 pub mod repl;

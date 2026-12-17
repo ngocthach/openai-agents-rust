@@ -135,10 +135,7 @@ async fn an_override_handoff_is_advertised_and_dispatched() {
     let (model, session) = connect(agent, config).await;
     assert_eq!(tool_names(&model), ["transfer_to_billing"]);
     call_and_wait(&model, &session, "transfer_to_billing").await;
-    assert_eq!(
-        outputs(&model),
-        [json!({"assistant": "billing"}).to_string()]
-    );
+    assert_eq!(outputs(&model), [r#"{"assistant": "billing"}"#]);
     assert_eq!(
         model
             .last_session_settings()

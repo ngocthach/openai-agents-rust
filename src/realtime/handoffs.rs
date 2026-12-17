@@ -230,7 +230,7 @@ impl<C> RealtimeHandoff<C> {
 
     /// The model-visible output sent when the handoff completes.
     pub fn transfer_message(agent_name: &str) -> String {
-        json!({ "assistant": agent_name }).to_string()
+        crate::handoffs::Handoff::<()>::get_transfer_message(agent_name)
     }
 
     /// The tool spec exposed to the realtime model.
@@ -268,7 +268,7 @@ mod tests {
     fn transfer_message_matches_core_format() {
         assert_eq!(
             RealtimeHandoff::<()>::transfer_message("x"),
-            r#"{"assistant":"x"}"#
+            crate::handoffs::Handoff::<()>::get_transfer_message("x")
         );
     }
 }

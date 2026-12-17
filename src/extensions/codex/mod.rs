@@ -58,7 +58,6 @@ pub mod exec;
 pub mod items;
 pub mod options;
 pub mod output_schema;
-mod py_json;
 mod span_budget;
 pub mod thread;
 pub mod thread_options;

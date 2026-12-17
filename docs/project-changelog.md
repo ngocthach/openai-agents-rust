@@ -63,6 +63,8 @@ Behaviour:
   handoff input filter that removes an approved call from `new_items` removes its approval with it
   (Python keeps both), and a saved state whose response boundary could not be proven does not
   restore decided approvals.
+- The handoff transfer message is `json.dumps`'s text, `{"assistant": "<name>"}` with a space and
+  non-ASCII escaped, as Python sends it (it was compact JSON), also in realtime.
 - Approvals of native and custom tool calls are saved as the model's own call, without the `name`
   and `arguments` the SDK fills in; both are filled in again on load.
 - Response and generation span usage, streamed Chat Completions response usage, saved run usage and the SQLite

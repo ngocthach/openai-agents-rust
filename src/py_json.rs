@@ -1,10 +1,10 @@
 //! JSON text byte-compatible with CPython's `json.dumps(..., ensure_ascii=True)`.
 //!
-//! The Codex extension sends its tool result to the model as a JSON string and sizes span
-//! payloads against a character budget. Both are observable, so the bytes must match the Python
-//! SDK: `serde_json` leaves non-ASCII characters unescaped and writes no space after `,` / `:`,
-//! while `json.dumps` escapes every character outside `0x20..=0x7e` and defaults to the
-//! `", "` / `": "` separators.
+//! The handoff transfer message and the Codex extension's tool result reach the model as JSON
+//! text, and Codex sizes span payloads against a character budget. All are observable, so the
+//! bytes must match the Python SDK: `serde_json` leaves non-ASCII characters unescaped and
+//! writes no space after `,` / `:`, while `json.dumps` escapes every character outside
+//! `0x20..=0x7e` and defaults to the `", "` / `": "` separators.
 
 use serde_json::Value;
 

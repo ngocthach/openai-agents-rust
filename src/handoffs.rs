@@ -469,8 +469,15 @@ impl<C: Send + Sync + 'static> Handoff<C> {
     }
 
     /// The transfer message used as the handoff tool output.
+    /// `json.dumps({"assistant": name})`, byte for byte, as the model sees it in Python.
     pub fn get_transfer_message(agent_name: &str) -> String {
-        json!({"assistant": agent_name}).to_string()
+        use crate::py_json;
+        let mut out = String::from("{");
+        py_json::write_string(&mut out, "assistant");
+        out.push_str(py_json::DEFAULT_SEPARATORS.1);
+        py_json::write_string(&mut out, agent_name);
+        out.push('}');
+        out
     }
 
     /// The tool spec exposed to the model.
@@ -523,7 +530,7 @@ mod tests {
         assert_eq!(a.name, "Billing agent");
         assert_eq!(
             Handoff::<()>::get_transfer_message("x"),
-            r#"{"assistant":"x"}"#
+            r#"{"assistant": "x"}"#
         );
     }
 
