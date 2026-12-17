@@ -7386,6 +7386,9 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
         let mut survivors: HashSet<u64> = HashSet::new();
         let mut session_only = Vec::new();
         let mut after: Option<u64> = None;
+        // Survivors keep the public order: an earlier item the filter moved before the previous
+        // survivor stays public as a session-only item, and the moved copy is hidden.
+        let mut next_position = 0;
         for (source, item) in old {
             match source {
                 Some(index) if index >= pre_count => {
@@ -7395,15 +7398,16 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                 }
                 Some(_) if item.occurrence.0.is_some_and(|k| self.hidden.contains(&k)) => {}
                 Some(_) => {
-                    let survived = item.occurrence.0.filter(|key| {
-                        !survivors.contains(key)
-                            && filtered_pre
-                                .iter()
-                                .any(|i| i.occurrence.0 == Some(*key) && *i == item)
+                    let survived = item.occurrence.0.and_then(|key| {
+                        let position = filtered_pre[next_position..]
+                            .iter()
+                            .position(|i| i.occurrence.0 == Some(key) && *i == item)?;
+                        Some((key, next_position + position))
                     });
                     match survived {
-                        Some(key) => {
+                        Some((key, position)) => {
                             survivors.insert(key);
+                            next_position = position + 1;
                             after = Some(key);
                         }
                         None => session_only.push((after, item)),

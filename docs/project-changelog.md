@@ -68,15 +68,19 @@ Behaviour:
   `to_input_list_with(ToInputListMode::Normalized)` replays the continuation the next agent saw
   whenever it differs from that history, as Python does. A restored state's public history is its
   `session_items`, as in Python; a missing, invalid or reordered index map links each generated
-  item to the next equal session item. Code that counts `new_items` after a filtered handoff sees
+  item to the next equal session item. Earlier items a filter reorders keep their original order
+  in that history, as in Python. Code that counts `new_items` after a filtered handoff sees
   the earlier turns' items again.
   Remaining difference, unchanged by this release: when a filter sets `input_items` (as
   `nest_handoff_history` used as an `input_filter` does), Rust keeps the handoff call and output
   among the saved `generated_items`, so the index map and the normalized input list differ from
   Python's, and a run paused after that handoff sends both items to the next agent's model again
-  when it resumes (Python sends only the summary and the new turn). The
-  `RunConfig::nest_handoff_history` setting is not affected. `session_items`, `new_items` and the
-  default input list are the same as Python's.
+  when it resumes (Python sends only the summary and the new turn). With
+  `RunConfig::nest_handoff_history` a Rust resume sends what Python sends, but the saved state
+  marks the summarized items with a Rust-only `model_input_start`, so Python resuming a Rust state
+  sends them again. A filter that reorders earlier items is saved with a `null` entry where
+  Python records the reordered link. `session_items`, `new_items` and the default input list are
+  the same as Python's.
 - The handoff transfer message is `json.dumps`'s text, `{"assistant": "<name>"}` with a space and
   non-ASCII escaped, as Python sends it (it was compact JSON), also in realtime.
 - Approvals of native and custom tool calls are saved as the model's own call, without the `name`

@@ -667,6 +667,51 @@ async fn a_nested_history_pause_keeps_the_earlier_turns() {
     }
 }
 
+#[tokio::test]
+async fn a_filter_that_reorders_earlier_items_keeps_their_original_order() {
+    fn reverse(mut data: HandoffInputData) -> HandoffInputData {
+        data.pre_handoff_items.reverse();
+        data
+    }
+    for json in [false, true] {
+        let b = Arc::new(
+            Agent::<()>::new("b")
+                .with_tool(tool("danger", "ran", true))
+                .with_model_instance(model(vec![
+                    vec![call("danger", "d")],
+                    vec![assistant_message("bye")],
+                ])),
+        );
+        let agent = Agent::<()>::new("a")
+            .with_tool(tool("safe", "ok", false))
+            .with_handoff(Handoff::new(b).with_input_filter(reverse))
+            .with_model_instance(model(vec![
+                vec![call("safe", "s")],
+                vec![function_call_with_id("transfer_to_b", "{}", "h")],
+            ]));
+        let paused = Runner::run(&agent, "go").await.unwrap();
+        let done = approve_and_resume(&agent, &paused, json).await;
+        let history = [
+            "tool_call:s",
+            "tool_call_output:s=ok",
+            "handoff_call:h",
+            "handoff_output:h={\"assistant\": \"b\"}",
+            "tool_call:d",
+            "tool_approval:d",
+            "tool_call_output:d=ran",
+            "message_output",
+        ];
+        assert_eq!(names(&done.new_items), history, "json={json}");
+        let saved = done.to_state().to_json().unwrap();
+        assert_eq!(listed(&saved, "session_items"), history);
+        // The next agent saw the filter's order.
+        assert_eq!(
+            input_kinds(&done.to_input_list_with(ToInputListMode::Normalized))[..3],
+            ["user", "function_call_output:s", "function_call:s"]
+        );
+    }
+}
+
 #[test]
 fn the_transfer_message_is_written_as_python_writes_it() {
     assert_eq!(
