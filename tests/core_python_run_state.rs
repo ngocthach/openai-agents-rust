@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use openai_agents_sdk::items::RunItemKind;
+use openai_agents_sdk::result::ToInputListMode;
 use openai_agents_sdk::run_state::{CURRENT_SCHEMA_VERSION, ContextRestoreOptions, RunState};
 use openai_agents_sdk::testing::{FakeModel, assistant_message, assistant_message_with_id};
 use openai_agents_sdk::tool::FunctionTool;
@@ -408,6 +409,111 @@ async fn python_mixed_batch_resumes_only_the_parked_call() {
     // The sibling already produced its output; it is not executed a second time.
     assert_eq!(weather.load(Ordering::SeqCst), 0);
     assert_eq!(result.final_output_text().as_deref(), Some("Both handled."));
+}
+
+#[tokio::test]
+async fn python_state_after_a_filtered_handoff_resumes_with_the_earlier_turns() {
+    // The handoff filter redacted the weather output and repeated the first call for the next
+    // agent; Python's public history keeps the original items.
+    let mut state = load("filtered_handoff_interrupted.json");
+    let history: Vec<_> = state
+        .session_items()
+        .iter()
+        .map(|i| serde_json::to_value(i).unwrap())
+        .collect();
+    assert_eq!(history.len(), 6);
+    assert_eq!(
+        history[1]["raw_item"]["output"],
+        json!("The weather in Paris is sunny.")
+    );
+
+    let (deleted, weather) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let model = fake();
+    model.add_turn(vec![assistant_message("done")]);
+    let files = Arc::new(
+        Agent::<()>::new("File Agent")
+            .with_tool(counting_tool(
+                "delete_file",
+                deleted.clone(),
+                "deleted /tmp/report.txt",
+            ))
+            .with_model_instance(model.clone()),
+    );
+    let triage = Agent::<()>::new("Triage Agent")
+        .with_tool(counting_tool("get_weather", weather.clone(), "sunny"))
+        .with_handoff(handoff(files))
+        .with_model_instance(model);
+    let item = state.get_interruptions()[0].clone();
+    state.approve(&item, false);
+    let result = Runner::run(&triage, state).await.unwrap();
+    assert_eq!(deleted.load(Ordering::SeqCst), 1);
+    assert_eq!(weather.load(Ordering::SeqCst), 0);
+
+    // What Python reports for the same resume.
+    let kinds = |items: &[openai_agents_sdk::InputItem]| -> Vec<String> {
+        items
+            .iter()
+            .map(|i| {
+                let kind = i.0.get("type").or(i.0.get("role"));
+                kind.and_then(Value::as_str).unwrap_or("?").to_string()
+            })
+            .collect()
+    };
+    let new_items: Vec<String> = result
+        .new_items
+        .iter()
+        .map(|i| {
+            serde_json::to_value(i).unwrap()["type"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        new_items,
+        [
+            "tool_call_item",
+            "tool_call_output_item",
+            "handoff_call_item",
+            "handoff_output_item",
+            "tool_call_item",
+            "tool_approval_item",
+            "tool_call_output_item",
+            "message_output_item",
+        ]
+    );
+    assert_eq!(
+        kinds(&result.to_input_list()),
+        [
+            "user",
+            "function_call",
+            "function_call_output",
+            "function_call",
+            "function_call_output",
+            "function_call",
+            "function_call_output",
+            "message",
+        ]
+    );
+    assert_eq!(
+        kinds(&result.to_input_list_with(ToInputListMode::Normalized)),
+        [
+            "user",
+            "function_call",
+            "function_call_output",
+            "function_call",
+            "function_call",
+            "function_call_output",
+            "function_call",
+            "function_call_output",
+            "message",
+        ]
+    );
+    let saved = result.to_state().to_json().unwrap();
+    assert_eq!(
+        saved["generated_session_item_indexes"],
+        json!([0, null, null, 2, 3, 4, 6, 7])
+    );
 }
 
 #[test]

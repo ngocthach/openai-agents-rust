@@ -375,6 +375,71 @@ async def mcp_policy_interrupted_run() -> dict[str, Any]:
     return result.to_state().to_json()
 
 
+def redact_earlier_outputs(data: Any) -> Any:
+    """A handoff input filter that redacts earlier tool outputs and repeats the first item."""
+    import dataclasses
+
+    pre = []
+    for item in data.pre_handoff_items:
+        if item.type == "tool_call_output_item":
+            raw = dict(item.raw_item)
+            raw["output"] = "REDACTED"
+            pre.append(dataclasses.replace(item, raw_item=raw, output="REDACTED"))
+        else:
+            pre.append(item)
+    pre.append(data.pre_handoff_items[0])
+    return data.clone(pre_handoff_items=tuple(pre))
+
+
+async def filtered_handoff_interrupted_run() -> dict[str, Any]:
+    """A run whose handoff input filter rewrote earlier items, paused by the next agent."""
+    model = ScriptedModel(
+        [
+            ModelStep(
+                output=[
+                    function_call(
+                        "get_weather", {"city": "Paris"}, call_id="call_weather_1", item_id="fc_w1"
+                    )
+                ],
+                usage=usage(),
+                response_id="resp_filtered_1",
+            ),
+            ModelStep(
+                output=[
+                    function_call(
+                        "transfer_to_file_agent", {}, call_id="call_handoff_1", item_id="fc_h1"
+                    )
+                ],
+                usage=usage(),
+                response_id="resp_filtered_2",
+            ),
+            ModelStep(
+                output=[
+                    function_call(
+                        "delete_file",
+                        {"path": "/tmp/report.txt"},
+                        call_id="call_delete_1",
+                        item_id="fc_d1",
+                    )
+                ],
+                usage=usage(),
+                response_id="resp_filtered_3",
+            ),
+        ]
+    )
+    files = Agent(name="File Agent", tools=[delete_file], model=model)
+    triage = Agent(
+        name="Triage Agent",
+        tools=[get_weather],
+        handoffs=[handoff(files, input_filter=redact_earlier_outputs)],
+        model=model,
+    )
+    result = await Runner.run(triage, "Weather, then delete", run_config=run_config())
+    assert result.interruptions, "expected an approval interruption"
+    model.assert_complete()
+    return result.to_state().to_json()
+
+
 FIXTURES = {
     "completed.json": completed_run,
     "interrupted_approval.json": interrupted_run,
@@ -383,6 +448,7 @@ FIXTURES = {
     "second_turn_interrupted.json": second_turn_interrupted_run,
     "mixed_batch_interrupted.json": mixed_batch_run,
     "mcp_policy_interrupted.json": mcp_policy_interrupted_run,
+    "filtered_handoff_interrupted.json": filtered_handoff_interrupted_run,
 }
 
 

@@ -66,13 +66,18 @@ pub struct RunState {
     pub original_input: Vec<InputItem>,
     /// Items generated so far.
     pub generated_items: Vec<RunItem>,
-    /// Approval items of calls already decided, each with the index into `generated_items` it
-    /// comes before. They are part of the run's public history ([`session_items`]) but not of
-    /// what the run continues from, as Python keeps them in `session_items` only.
+    /// Items of the run's public history ([`session_items`]) that the run does not continue
+    /// from, each with the index into `generated_items` it comes before: decided approvals, and
+    /// items of earlier turns a handoff input filter left out. Python keeps them in
+    /// `session_items` only.
     ///
     /// [`session_items`]: Self::session_items
     #[serde(default)]
-    pub resolved_approval_items: Vec<(usize, RunItem)>,
+    pub session_only_items: Vec<(usize, RunItem)>,
+    /// Indexes of generated items that are not part of the public history: copies a handoff
+    /// input filter made of earlier items.
+    #[serde(default)]
+    pub hidden_generated_items: BTreeSet<usize>,
     /// Raw model responses so far.
     pub model_responses: Vec<ModelResponse>,
     /// Usage accumulated so far.
@@ -554,9 +559,15 @@ impl RunState {
             .map(|i| kept_before(*i))
             .collect();
         let resolved: Vec<usize> = self
-            .resolved_approval_items
+            .session_only_items
             .iter()
             .map(|(before, _)| kept_before(*before))
+            .collect();
+        let hidden: BTreeSet<usize> = self
+            .hidden_generated_items
+            .iter()
+            .filter(|i| keep.get(**i).copied().unwrap_or(true))
+            .map(|i| kept_before(*i))
             .collect();
         let mut index = 0;
         self.generated_items.retain(|_| {
@@ -569,43 +580,57 @@ impl RunState {
         self.session_saved_items = session_saved_items;
         self.server_sent_items = server_sent_items;
         self.nested_history_owned_items = owned;
-        for ((before, _), moved) in self.resolved_approval_items.iter_mut().zip(resolved) {
+        for ((before, _), moved) in self.session_only_items.iter_mut().zip(resolved) {
             *before = moved;
         }
+        self.hidden_generated_items = hidden;
     }
 
-    /// The run's public history: the generated items with the decided approvals in their
-    /// original places. Python's `session_items`.
+    /// The run's public history, Python's `session_items`: the generated items, without the
+    /// hidden ones, and the session-only items in their places.
     pub fn session_items(&self) -> Vec<RunItem> {
         let mut items = Vec::new();
-        let mut resolved = self.resolved_approval_items.iter().peekable();
+        let mut resolved = self.session_only_items.iter().peekable();
         for (index, item) in self.generated_items.iter().enumerate() {
-            while let Some((_, approval)) = resolved.next_if(|(before, _)| *before <= index) {
-                items.push(approval.clone());
+            while let Some((_, only)) = resolved.next_if(|(before, _)| *before <= index) {
+                items.push(only.clone());
             }
-            items.push(item.clone());
+            if !self.hidden_generated_items.contains(&index) {
+                items.push(item.clone());
+            }
         }
-        items.extend(resolved.map(|(_, approval)| approval.clone()));
+        items.extend(resolved.map(|(_, only)| only.clone()));
         items
     }
 
-    /// The position of `generated_items[index]` in [`session_items`](Self::session_items).
-    pub(crate) fn session_index(&self, index: usize) -> usize {
-        index
-            + self
-                .resolved_approval_items
-                .iter()
-                .take_while(|(before, _)| *before <= index)
-                .count()
+    /// The position of `generated_items[index]` in [`session_items`](Self::session_items), or
+    /// `None` when that item is hidden.
+    pub(crate) fn session_index(&self, index: usize) -> Option<usize> {
+        if self.hidden_generated_items.contains(&index) {
+            return None;
+        }
+        let hidden = self.hidden_generated_items.range(..index).count();
+        let only = self
+            .session_only_items
+            .iter()
+            .take_while(|(before, _)| *before <= index)
+            .count();
+        Some(index - hidden + only)
     }
 
     /// Put a run's items in place from `placed`: each item with its index in the current
-    /// `generated_items`, or `None` for an approval an earlier pause raised. While the run is
-    /// paused, the approvals of its current turn stay in `generated_items`, as in Python.
-    pub(crate) fn place_items(&mut self, placed: Vec<(Option<usize>, RunItem)>) {
+    /// `generated_items`, or `None` for a session-only item. While the run is paused, the
+    /// approvals of its current turn stay in `generated_items`, as in Python. A generated item
+    /// whose occurrence key is in `hidden` is kept out of the public history.
+    pub(crate) fn place_items(
+        &mut self,
+        placed: Vec<(Option<usize>, RunItem)>,
+        hidden: &std::collections::HashSet<u64>,
+    ) {
         let paused = !self.interruptions.is_empty();
         let mut generated = Vec::with_capacity(placed.len());
         let mut resolved = Vec::new();
+        let mut hidden_indexes = BTreeSet::new();
         let mut moved = BTreeMap::new();
         let mut in_turn = false;
         for (source, item) in placed {
@@ -613,9 +638,17 @@ impl RunState {
                 Some(index) => {
                     in_turn |= index >= self.turn_start_index;
                     moved.insert(index, generated.len());
+                    if item.occurrence.0.is_some_and(|key| hidden.contains(&key)) {
+                        hidden_indexes.insert(generated.len());
+                    }
                     generated.push(item);
                 }
-                None if paused && in_turn => generated.push(item),
+                None if paused
+                    && in_turn
+                    && matches!(item.kind, crate::items::RunItemKind::ToolApproval { .. }) =>
+                {
+                    generated.push(item)
+                }
                 None => resolved.push((generated.len(), item)),
             }
         }
@@ -633,7 +666,8 @@ impl RunState {
                 None => false,
             });
         self.generated_items = generated;
-        self.resolved_approval_items = resolved;
+        self.session_only_items = resolved;
+        self.hidden_generated_items = hidden_indexes;
     }
 
     /// Skip the items of agents the graph rooted at `names` does not contain, as Python's
@@ -668,7 +702,7 @@ impl RunState {
                 None => true,
             })
             .collect();
-        self.resolved_approval_items
+        self.session_only_items
             .retain(|(_, item)| unknown(item).is_none());
         self.remove_generated_items(&keep);
         if let Some(processed) = &mut self.last_processed_response {

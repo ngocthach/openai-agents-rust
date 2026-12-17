@@ -1,0 +1,606 @@
+//! What a run reports as its history once a handoff input filter changed what the next agent
+//! sees: the earlier turns' items stay as they were, and only the current turn follows the
+//! filter, as Python's `session_items` do.
+
+use std::sync::Arc;
+
+use futures::StreamExt;
+use openai_agents_sdk::extensions::handoff_filters::{nest_handoff_history, remove_all_tools};
+use openai_agents_sdk::handoffs::HandoffInputData;
+use openai_agents_sdk::items::{OutputItem, RunItem, RunItemKind};
+use openai_agents_sdk::memory::InMemorySession;
+use openai_agents_sdk::result::{RunResult, ToInputListMode};
+use openai_agents_sdk::run_state::RunState;
+use openai_agents_sdk::stream_events::StreamEvent;
+use openai_agents_sdk::testing::{FakeModel, assistant_message, function_call_with_id};
+use openai_agents_sdk::tool::FunctionTool;
+use openai_agents_sdk::{Agent, Handoff, RunOptions, Runner, Session};
+use serde_json::{Value, json};
+
+fn tool(name: &str, output: &'static str, asks: bool) -> FunctionTool<()> {
+    FunctionTool::<()>::new(name, "Runs", move |_ctx, _args: Value| async move {
+        Ok(output.to_string())
+    })
+    .with_params_json_schema(json!({
+        "type": "object", "properties": {"x": {"type": "string"}},
+        "required": ["x"], "additionalProperties": false
+    }))
+    .with_needs_approval(asks)
+}
+
+fn call(name: &str, id: &str) -> OutputItem {
+    function_call_with_id(name, r#"{"x":"1"}"#, id)
+}
+
+fn model(turns: Vec<Vec<OutputItem>>) -> Arc<FakeModel> {
+    let model = Arc::new(FakeModel::new());
+    for turn in turns {
+        model.add_turn(turn);
+    }
+    model
+}
+
+/// `<kind>:<call id>[=<output>]` of a serialized item.
+fn name(item: &Value) -> String {
+    let mut out = item["type"]
+        .as_str()
+        .unwrap()
+        .trim_end_matches("_item")
+        .to_string();
+    if let Some(id) = item["raw_item"]["call_id"].as_str() {
+        out.push_str(&format!(":{id}"));
+    }
+    if let Some(output) = item["raw_item"]["output"].as_str() {
+        out.push_str(&format!("={output}"));
+    }
+    out
+}
+
+fn names(items: &[RunItem]) -> Vec<String> {
+    items
+        .iter()
+        .map(|i| name(&serde_json::to_value(i).unwrap()))
+        .collect()
+}
+
+fn listed(state: &Value, key: &str) -> Vec<String> {
+    state[key].as_array().unwrap().iter().map(name).collect()
+}
+
+fn kinds(input: &[openai_agents_sdk::InputItem]) -> Vec<String> {
+    input
+        .iter()
+        .map(|i| {
+            let kind = i.0.get("type").or(i.0.get("role")).and_then(Value::as_str);
+            kind.unwrap_or("?").to_string()
+        })
+        .collect()
+}
+
+/// Agent `a` calls `safe`, then hands off to `b` through `filter`; `b` says bye.
+fn handing_off(filter: fn(HandoffInputData) -> HandoffInputData) -> Agent<()> {
+    let b = Arc::new(
+        Agent::<()>::new("b").with_model_instance(model(vec![vec![assistant_message("bye")]])),
+    );
+    Agent::<()>::new("a")
+        .with_tool(tool("safe", "ok", false))
+        .with_handoff(Handoff::new(b).with_input_filter(filter))
+        .with_model_instance(model(vec![
+            vec![call("safe", "s")],
+            vec![
+                assistant_message("thinking"),
+                function_call_with_id("transfer_to_b", "{}", "h"),
+            ],
+        ]))
+}
+
+#[tokio::test]
+async fn a_filter_leaves_the_earlier_turns_in_the_reported_history() {
+    for streamed in [false, true] {
+        let agent = handing_off(remove_all_tools);
+        let session: Arc<dyn Session> = Arc::new(InMemorySession::new("filtered"));
+        let options = RunOptions::new(()).session(session.clone());
+        let mut events = Vec::new();
+        let result = if streamed {
+            let mut run = Runner::run_streamed_with_options(&agent, "go", options);
+            {
+                let mut source = std::pin::pin!(run.stream_events());
+                while let Some(event) = source.next().await {
+                    if let StreamEvent::RunItem { name, .. } = event.unwrap() {
+                        events.push(format!("{name:?}"));
+                    }
+                }
+            }
+            run.into_result().unwrap()
+        } else {
+            Runner::run_with_options(&agent, "go", options)
+                .await
+                .unwrap()
+        };
+        let history = [
+            "tool_call:s",
+            "tool_call_output:s=ok",
+            "message_output",
+            "message_output",
+        ];
+        assert_eq!(names(&result.new_items), history, "streamed={streamed}");
+        assert_eq!(
+            kinds(&result.to_input_list()),
+            [
+                "user",
+                "function_call",
+                "function_call_output",
+                "message",
+                "message"
+            ]
+        );
+        let saved = result.to_state().to_json().unwrap();
+        assert_eq!(listed(&saved, "session_items"), history);
+        assert_eq!(
+            listed(&saved, "generated_items"),
+            ["message_output", "message_output"]
+        );
+        assert_eq!(saved["generated_session_item_indexes"], json!([2, 3]));
+        assert_eq!(
+            kinds(&session.get_items(None).await.unwrap()),
+            [
+                "user",
+                "function_call",
+                "function_call_output",
+                "message",
+                "message"
+            ]
+        );
+        if streamed {
+            // The handoff output the filter removed is never announced.
+            assert_eq!(
+                events,
+                [
+                    "ToolCalled",
+                    "ToolOutput",
+                    "MessageOutputCreated",
+                    "HandoffRequested",
+                    "MessageOutputCreated"
+                ]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unfiltered_handoff_is_announced() {
+    let agent = handing_off(|data| data);
+    let mut run = Runner::run_streamed(&agent, "go");
+    let mut events = Vec::new();
+    {
+        let mut source = std::pin::pin!(run.stream_events());
+        while let Some(event) = source.next().await {
+            if let StreamEvent::RunItem { name, .. } = event.unwrap() {
+                events.push(format!("{name:?}"));
+            }
+        }
+    }
+    assert!(events.contains(&"HandoffOccured".to_string()), "{events:?}");
+}
+
+/// Redacts the earlier tool output and repeats the first earlier item.
+fn rewrite(mut data: HandoffInputData) -> HandoffInputData {
+    let first = data.pre_handoff_items[0].clone();
+    for item in &mut data.pre_handoff_items {
+        if let RunItemKind::ToolCallOutput {
+            raw_item, output, ..
+        } = &mut item.kind
+        {
+            raw_item["output"] = json!("REDACTED");
+            *output = json!("REDACTED");
+        }
+    }
+    data.pre_handoff_items.push(first);
+    data
+}
+
+#[tokio::test]
+async fn copies_a_filter_makes_of_earlier_items_stay_out_of_the_history() {
+    let agent = handing_off(rewrite);
+    let result = Runner::run(&agent, "go").await.unwrap();
+    let history = [
+        "tool_call:s",
+        "tool_call_output:s=ok",
+        "message_output",
+        "handoff_call:h",
+        "handoff_output:h={\"assistant\": \"b\"}",
+        "message_output",
+    ];
+    assert_eq!(names(&result.new_items), history);
+    let saved = result.to_state().to_json().unwrap();
+    assert_eq!(listed(&saved, "session_items"), history);
+    assert_eq!(
+        listed(&saved, "generated_items"),
+        [
+            "tool_call:s",
+            "tool_call_output:s=REDACTED",
+            "tool_call:s",
+            "message_output",
+            "handoff_call:h",
+            "handoff_output:h={\"assistant\": \"b\"}",
+            "message_output",
+        ]
+    );
+    assert_eq!(
+        saved["generated_session_item_indexes"],
+        json!([0, null, null, 2, 3, 4, 5])
+    );
+    // The saved layout reads back to the same history.
+    let restored = RunState::from_json(saved).unwrap();
+    assert_eq!(names(&restored.session_items()), history);
+}
+
+async fn approve_and_resume(
+    agent: &Agent<()>,
+    paused: &RunResult<()>,
+    json: bool,
+) -> RunResult<()> {
+    let mut state = paused.to_state();
+    if json {
+        state = RunState::from_json(state.to_json().unwrap()).unwrap();
+    }
+    let item = state.get_interruptions()[0].clone();
+    state.approve(&item, false);
+    Runner::run(agent, state).await.unwrap()
+}
+
+#[tokio::test]
+async fn an_approval_before_a_filtered_handoff_stays_in_the_history() {
+    for json in [false, true] {
+        let b = Arc::new(
+            Agent::<()>::new("b").with_model_instance(model(vec![vec![assistant_message("bye")]])),
+        );
+        let agent = Agent::<()>::new("a")
+            .with_tool(tool("danger", "ran", true))
+            .with_handoff(Handoff::new(b).with_input_filter(remove_all_tools))
+            .with_model_instance(model(vec![
+                vec![call("danger", "d")],
+                vec![function_call_with_id("transfer_to_b", "{}", "h")],
+            ]));
+        let paused = Runner::run(&agent, "go").await.unwrap();
+        let done = approve_and_resume(&agent, &paused, json).await;
+        let history = [
+            "tool_call:d",
+            "tool_approval:d",
+            "tool_call_output:d=ran",
+            "message_output",
+        ];
+        assert_eq!(names(&done.new_items), history, "json={json}");
+        let saved = done.to_state().to_json().unwrap();
+        assert_eq!(listed(&saved, "session_items"), history);
+        assert_eq!(saved["generated_session_item_indexes"], json!([3]));
+    }
+}
+
+#[tokio::test]
+async fn a_pause_after_a_filtered_handoff_keeps_the_earlier_turns() {
+    for json in [false, true] {
+        let b = Arc::new(
+            Agent::<()>::new("b")
+                .with_tool(tool("danger", "ran", true))
+                .with_model_instance(model(vec![
+                    vec![call("danger", "d")],
+                    vec![assistant_message("bye")],
+                ])),
+        );
+        let agent = Agent::<()>::new("a")
+            .with_tool(tool("safe", "ok", false))
+            .with_handoff(Handoff::new(b).with_input_filter(remove_all_tools))
+            .with_model_instance(model(vec![
+                vec![call("safe", "s")],
+                vec![function_call_with_id("transfer_to_b", "{}", "h")],
+            ]));
+        let paused = Runner::run(&agent, "go").await.unwrap();
+        assert_eq!(
+            names(&paused.new_items),
+            [
+                "tool_call:s",
+                "tool_call_output:s=ok",
+                "tool_call:d",
+                "tool_approval:d"
+            ]
+        );
+        let saved = paused.to_state().to_json().unwrap();
+        assert_eq!(
+            listed(&saved, "generated_items"),
+            ["tool_call:d", "tool_approval:d"]
+        );
+        assert_eq!(saved["generated_session_item_indexes"], json!([2, 3]));
+
+        let done = approve_and_resume(&agent, &paused, json).await;
+        let history = [
+            "tool_call:s",
+            "tool_call_output:s=ok",
+            "tool_call:d",
+            "tool_approval:d",
+            "tool_call_output:d=ran",
+            "message_output",
+        ];
+        assert_eq!(names(&done.new_items), history, "json={json}");
+        let saved = done.to_state().to_json().unwrap();
+        assert_eq!(listed(&saved, "session_items"), history);
+        assert_eq!(saved["generated_session_item_indexes"], json!([2, 4, 5]));
+        assert_eq!(
+            kinds(&done.to_input_list()),
+            [
+                "user",
+                "function_call",
+                "function_call_output",
+                "function_call",
+                "function_call_output",
+                "message"
+            ]
+        );
+    }
+}
+
+/// `a` calls `safe` and hands off to `b` through `filter`; `b` does the same towards `c`.
+fn two_handoffs(filter: fn(HandoffInputData) -> HandoffInputData) -> Agent<()> {
+    let c = Arc::new(
+        Agent::<()>::new("c").with_model_instance(model(vec![vec![assistant_message("bye")]])),
+    );
+    let b = Arc::new(
+        Agent::<()>::new("b")
+            .with_tool(tool("safe", "ok", false))
+            .with_handoff(Handoff::new(c).with_input_filter(filter))
+            .with_model_instance(model(vec![
+                vec![call("safe", "s2")],
+                vec![function_call_with_id("transfer_to_c", "{}", "h2")],
+            ])),
+    );
+    Agent::<()>::new("a")
+        .with_tool(tool("safe", "ok", false))
+        .with_handoff(Handoff::new(b).with_input_filter(filter))
+        .with_model_instance(model(vec![
+            vec![call("safe", "s")],
+            vec![function_call_with_id("transfer_to_b", "{}", "h")],
+        ]))
+}
+
+fn input_kinds(input: &[openai_agents_sdk::InputItem]) -> Vec<String> {
+    input
+        .iter()
+        .map(|i| {
+            let kind = i.0.get("type").or(i.0.get("role")).and_then(Value::as_str);
+            match i.0.get("call_id").and_then(Value::as_str) {
+                Some(id) => format!("{}:{id}", kind.unwrap_or("?")),
+                None => kind.unwrap_or("?").to_string(),
+            }
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn each_filtered_handoff_keeps_the_turns_before_it() {
+    let result = Runner::run(&two_handoffs(remove_all_tools), "go")
+        .await
+        .unwrap();
+    let history = [
+        "tool_call:s",
+        "tool_call_output:s=ok",
+        "tool_call:s2",
+        "tool_call_output:s2=ok",
+        "message_output",
+    ];
+    assert_eq!(names(&result.new_items), history);
+    let saved = result.to_state().to_json().unwrap();
+    assert_eq!(listed(&saved, "session_items"), history);
+    assert_eq!(saved["generated_session_item_indexes"], json!([4]));
+    assert_eq!(
+        input_kinds(&result.to_input_list_with(ToInputListMode::Normalized)),
+        ["user", "message"]
+    );
+
+    // The second filter copies the first filter's copies again; none of them is public.
+    let result = Runner::run(&two_handoffs(rewrite), "go").await.unwrap();
+    let history = [
+        "tool_call:s",
+        "tool_call_output:s=ok",
+        "handoff_call:h",
+        "handoff_output:h={\"assistant\": \"b\"}",
+        "tool_call:s2",
+        "tool_call_output:s2=ok",
+        "handoff_call:h2",
+        "handoff_output:h2={\"assistant\": \"c\"}",
+        "message_output",
+    ];
+    assert_eq!(names(&result.new_items), history);
+    let saved = result.to_state().to_json().unwrap();
+    assert_eq!(listed(&saved, "session_items"), history);
+    assert_eq!(
+        saved["generated_session_item_indexes"],
+        json!([0, null, null, 2, 3, 4, null, null, 6, 7, 8])
+    );
+}
+
+#[tokio::test]
+async fn a_rewritten_history_survives_a_pause_and_resume() {
+    for json in [false, true] {
+        let b = Arc::new(
+            Agent::<()>::new("b")
+                .with_tool(tool("danger", "ran", true))
+                .with_model_instance(model(vec![
+                    vec![call("danger", "d")],
+                    vec![assistant_message("bye")],
+                ])),
+        );
+        let agent = Agent::<()>::new("a")
+            .with_tool(tool("safe", "ok", false))
+            .with_handoff(Handoff::new(b).with_input_filter(rewrite))
+            .with_model_instance(model(vec![
+                vec![call("safe", "s")],
+                vec![function_call_with_id("transfer_to_b", "{}", "h")],
+            ]));
+        let paused = Runner::run(&agent, "go").await.unwrap();
+        let saved = paused.to_state().to_json().unwrap();
+        assert_eq!(
+            saved["generated_session_item_indexes"],
+            json!([0, null, null, 2, 3, 4, 5])
+        );
+
+        let done = approve_and_resume(&agent, &paused, json).await;
+        let history = [
+            "tool_call:s",
+            "tool_call_output:s=ok",
+            "handoff_call:h",
+            "handoff_output:h={\"assistant\": \"b\"}",
+            "tool_call:d",
+            "tool_approval:d",
+            "tool_call_output:d=ran",
+            "message_output",
+        ];
+        assert_eq!(names(&done.new_items), history, "json={json}");
+        let saved = done.to_state().to_json().unwrap();
+        assert_eq!(listed(&saved, "session_items"), history);
+        assert_eq!(
+            saved["generated_session_item_indexes"],
+            json!([0, null, null, 2, 3, 4, 6, 7])
+        );
+        assert_eq!(
+            input_kinds(&done.to_input_list()),
+            [
+                "user",
+                "function_call:s",
+                "function_call_output:s",
+                "function_call:h",
+                "function_call_output:h",
+                "function_call:d",
+                "function_call_output:d",
+                "message"
+            ]
+        );
+        // The continuation the next agent saw, copies included.
+        assert_eq!(
+            input_kinds(&done.to_input_list_with(ToInputListMode::Normalized)),
+            [
+                "user",
+                "function_call:s",
+                "function_call_output:s",
+                "function_call:s",
+                "function_call:h",
+                "function_call_output:h",
+                "function_call:d",
+                "function_call_output:d",
+                "message"
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_approval_in_the_handoff_response_is_resumed_after_the_filter() {
+    for json in [false, true] {
+        let b = Arc::new(
+            Agent::<()>::new("b").with_model_instance(model(vec![vec![assistant_message("bye")]])),
+        );
+        let agent = Agent::<()>::new("a")
+            .with_tool(tool("safe", "ok", false))
+            .with_tool(tool("danger", "ran", true))
+            .with_handoff(Handoff::new(b).with_input_filter(remove_all_tools))
+            .with_model_instance(model(vec![
+                vec![call("safe", "s")],
+                vec![
+                    call("danger", "d"),
+                    function_call_with_id("transfer_to_b", "{}", "h"),
+                ],
+            ]));
+        let paused = Runner::run(&agent, "go").await.unwrap();
+        assert_eq!(
+            names(&paused.new_items),
+            [
+                "tool_call:s",
+                "tool_call_output:s=ok",
+                "tool_call:d",
+                "handoff_call:h",
+                "tool_approval:d"
+            ]
+        );
+        let done = approve_and_resume(&agent, &paused, json).await;
+        let history = [
+            "tool_call:s",
+            "tool_call_output:s=ok",
+            "tool_call:d",
+            "handoff_call:h",
+            "tool_approval:d",
+            "message_output",
+        ];
+        assert_eq!(names(&done.new_items), history, "json={json}");
+        let saved = done.to_state().to_json().unwrap();
+        assert_eq!(listed(&saved, "session_items"), history);
+        assert_eq!(saved["generated_session_item_indexes"], json!([5]));
+        assert_eq!(
+            input_kinds(&done.to_input_list_with(ToInputListMode::Normalized)),
+            ["user", "message"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_nested_history_pause_keeps_the_earlier_turns() {
+    fn nest(data: HandoffInputData) -> HandoffInputData {
+        nest_handoff_history(data, None)
+    }
+    for json in [false, true] {
+        let b = Arc::new(
+            Agent::<()>::new("b")
+                .with_tool(tool("danger", "ran", true))
+                .with_model_instance(model(vec![
+                    vec![call("danger", "d")],
+                    vec![assistant_message("bye")],
+                ])),
+        );
+        let agent = Agent::<()>::new("a")
+            .with_tool(tool("safe", "ok", false))
+            .with_handoff(Handoff::new(b).with_input_filter(nest))
+            .with_model_instance(model(vec![
+                vec![call("safe", "s")],
+                vec![function_call_with_id("transfer_to_b", "{}", "h")],
+            ]));
+        let paused = Runner::run(&agent, "go").await.unwrap();
+        let done = approve_and_resume(&agent, &paused, json).await;
+        let history = [
+            "tool_call:s",
+            "tool_call_output:s=ok",
+            "handoff_call:h",
+            "handoff_output:h={\"assistant\": \"b\"}",
+            "tool_call:d",
+            "tool_approval:d",
+            "tool_call_output:d=ran",
+            "message_output",
+        ];
+        assert_eq!(names(&done.new_items), history, "json={json}");
+        let saved = done.to_state().to_json().unwrap();
+        assert_eq!(listed(&saved, "session_items"), history);
+        // The summary replaces the user input; each item is replayed once.
+        assert_eq!(
+            input_kinds(&done.to_input_list()),
+            [
+                "assistant",
+                "function_call:s",
+                "function_call_output:s",
+                "function_call:h",
+                "function_call_output:h",
+                "function_call:d",
+                "function_call_output:d",
+                "message"
+            ]
+        );
+    }
+}
+
+#[test]
+fn the_transfer_message_is_written_as_python_writes_it() {
+    assert_eq!(
+        Handoff::<()>::get_transfer_message("History Tutor"),
+        r#"{"assistant": "History Tutor"}"#
+    );
+    assert_eq!(
+        Handoff::<()>::get_transfer_message("Café \"b\""),
+        r#"{"assistant": "Caf\u00e9 \"b\""}"#
+    );
+}

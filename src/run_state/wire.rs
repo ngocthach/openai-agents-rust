@@ -2636,7 +2636,7 @@ pub(super) fn to_wire(state: &RunState, include_tracing_api_key: bool) -> Result
                 if state.current_response_boundary_unproven {
                     Value::Null
                 } else {
-                    Value::from(state.session_index(i))
+                    state.session_index(i).map_or(Value::Null, Value::from)
                 }
             })
             .collect::<Vec<_>>(),
@@ -2953,7 +2953,8 @@ pub(super) fn from_wire(value: &Value, version: &str) -> Result<RunState> {
         current_agent_identity: agent_identity_of(value.get("current_agent")),
         original_input: input_items(value.get("original_input")),
         generated_items,
-        resolved_approval_items: Vec::new(),
+        session_only_items: Vec::new(),
+        hidden_generated_items: Default::default(),
         model_responses: value
             .get("model_responses")
             .and_then(Value::as_array)
@@ -3135,58 +3136,73 @@ pub(super) fn from_wire(value: &Value, version: &str) -> Result<RunState> {
         pending.insert("response_id".into(), Value::Null);
     }
     super::nested_history::check_generated_session_indexes(value);
-    state.resolved_approval_items = resolved_approvals_from_wire(value, &state.generated_items)?;
+    (state.session_only_items, state.hidden_generated_items) =
+        session_layout_from_wire(value, &state.generated_items)?;
     state.nested_history_owned_items =
         super::nested_history::ownership_from_wire(value, &state, &keep_generated)?;
     state.remove_generated_items(&keep_generated);
     Ok(state)
 }
 
-/// The decided approvals `session_items` holds beyond `generated_items`, each with the index of
-/// the generated item it comes before. Only an index map that is valid as a whole says where
-/// one belongs, and one whose call left the generated items (a handoff filter) has no place.
-fn resolved_approvals_from_wire(
-    value: &Value,
-    generated: &[RunItem],
-) -> Result<Vec<(usize, RunItem)>> {
-    let list = |key: &str| value.get(key).and_then(Value::as_array);
-    let (Some(session), Some(mapping)) = (
-        list("session_items"),
-        list("generated_session_item_indexes"),
-    ) else {
-        return Ok(Vec::new());
+/// Session-only items with the generated index each comes before, and the hidden generated
+/// indexes.
+type SessionLayout = (Vec<(usize, RunItem)>, BTreeSet<usize>);
+
+/// The public history beyond the generated items, from `session_items` and the index map:
+/// the session-only items, each with the index of the generated item it comes before, and the
+/// generated items the session does not hold (a `null` entry). Python's public history is
+/// `session_items` itself, so when the map does not place the generated items in it in order
+/// (it is missing, invalid, or a filter reordered earlier items), every session item is
+/// session-only and every generated item hidden. Without `session_items` every generated item is
+/// public.
+fn session_layout_from_wire(value: &Value, generated: &[RunItem]) -> Result<SessionLayout> {
+    let Some(session) = value.get("session_items").and_then(Value::as_array) else {
+        return Ok((Vec::new(), BTreeSet::new()));
     };
-    let mapped: Option<Vec<usize>> = mapping
-        .iter()
-        .map(|v| v.as_u64().map(|i| i as usize))
-        .collect();
-    let Some(mapped) = mapped
-        .filter(|m| m.len() == generated.len() && m.is_sorted_by(|a, b| a < b))
-        .filter(|m| m.last().is_none_or(|last| *last < session.len()))
-    else {
-        return Ok(Vec::new());
-    };
-    let mut resolved = Vec::new();
+    let mapped: Option<Vec<Option<usize>>> = value
+        .get("generated_session_item_indexes")
+        .and_then(Value::as_array)
+        .filter(|m| m.len() == generated.len())
+        .and_then(|m| {
+            m.iter()
+                .map(|entry| match entry {
+                    Value::Null => Some(None),
+                    other => other
+                        .as_u64()
+                        .map(|i| i as usize)
+                        .filter(|i| *i < session.len())
+                        .map(Some),
+                })
+                .collect()
+        })
+        .filter(|m: &Vec<Option<usize>>| m.iter().flatten().is_sorted_by(|a, b| a < b));
+    // A layout that matches the generated items one to one needs no session-only items.
+    if session.len() == generated.len()
+        && mapped
+            .as_ref()
+            .is_some_and(|m| m.iter().enumerate().all(|(i, s)| *s == Some(i)))
+    {
+        return Ok((Vec::new(), BTreeSet::new()));
+    }
+    let mapped = mapped.unwrap_or_else(|| vec![None; generated.len()]);
+    let indexes: Vec<usize> = mapped.iter().flatten().copied().collect();
+    let hidden: BTreeSet<usize> = (0..mapped.len()).filter(|i| mapped[*i].is_none()).collect();
+    let mut only = Vec::new();
     for (index, raw) in session.iter().enumerate() {
-        if raw.get("type").and_then(Value::as_str) != Some("tool_approval_item")
-            || mapped.binary_search(&index).is_ok()
-        {
+        if indexes.binary_search(&index).is_ok() {
             continue;
         }
         let Some(item) = run_item_from_wire(raw)? else {
             continue;
         };
-        let before = mapped.partition_point(|i| *i < index);
-        let call = raw_call_id(raw.get("raw_item").unwrap_or(&Value::Null));
-        let called = call.is_some()
-            && generated[..before]
-                .iter()
-                .any(|i| raw_call_id(&i.to_input_item().0) == call);
-        if called {
-            resolved.push((before, item));
-        }
+        // Before the first generated item that the session holds later.
+        let before = mapped
+            .iter()
+            .position(|m| m.is_some_and(|m| m > index))
+            .unwrap_or(generated.len());
+        only.push((before, item));
     }
-    Ok(resolved)
+    Ok((only, hidden))
 }
 
 fn input_items(value: Option<&Value>) -> Vec<InputItem> {

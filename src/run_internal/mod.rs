@@ -393,9 +393,13 @@ struct RunLoop<C: Send + Sync + 'static> {
     resumed_pre_count: Option<usize>,
     /// Source of [`RunItem`] lineage keys.
     next_occurrence: u64,
-    /// Approval items of earlier pauses, each with the occurrence key of the generated item it
-    /// follows. Results show them in place; the run itself continues without them.
-    earlier_approvals: Vec<(Option<u64>, RunItem)>,
+    /// Items of the public history the run does not continue from (decided approvals, and
+    /// earlier items a handoff input filter left out), each with the occurrence key of the
+    /// generated item it follows. Results show them in place.
+    session_only: Vec<(Option<u64>, RunItem)>,
+    /// Occurrence keys of generated items that are not part of the public history: copies a
+    /// handoff input filter made of earlier items.
+    hidden: HashSet<u64>,
     /// Generated items before this index came from a snapshot that recorded no nested-history
     /// ownership; a nested handoff never claims them as forwarded.
     unclaimable_prefix: usize,
@@ -1238,7 +1242,8 @@ pub(crate) async fn run_loop<C: Send + Sync + 'static>(
         resumed_from_failure: false,
         resumed_pre_count: None,
         next_occurrence: 0,
-        earlier_approvals: Vec::new(),
+        session_only: Vec::new(),
+        hidden: HashSet::new(),
         unclaimable_prefix: 0,
         settle_notified: None,
         last_store: None,
@@ -2003,8 +2008,21 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
         // got an output. Port of `normalize_resumed_input`.
         self.model_prefix =
             items::drop_orphan_function_calls_keeping_async(state.original_input.clone());
-        // The public history with its approvals, in order; the run continues without them.
-        let session_items = state.session_items();
+        // The public history in order: each item with its generated index, or `None` for a
+        // session-only one. The run continues without approvals.
+        let placed: Vec<(Option<usize>, RunItem)> = {
+            let mut only = state.session_only_items.iter().peekable();
+            let mut placed = Vec::new();
+            for (index, item) in state.generated_items.iter().enumerate() {
+                while let Some((_, item)) = only.next_if(|(before, _)| *before <= index) {
+                    placed.push((None, item.clone()));
+                }
+                placed.push((Some(index), item.clone()));
+            }
+            placed.extend(only.map(|(_, item)| (None, item.clone())));
+            placed
+        };
+        let was_hidden = state.hidden_generated_items.clone();
         let keep: Vec<bool> = state
             .generated_items
             .iter()
@@ -2022,15 +2040,23 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             .iter()
             .filter_map(|item| item.occurrence.0)
             .fold(self.next_occurrence, u64::max);
-        let mut preceding = 0usize;
-        for item in session_items {
-            if matches!(item.kind, RunItemKind::ToolApproval { .. }) {
-                let key = preceding
-                    .checked_sub(1)
-                    .map(|index| self.occurrence_of(index));
-                self.earlier_approvals.push((key, item));
-            } else {
-                preceding += 1;
+        // Session-only items follow the last public item the run continues from.
+        let mut kept = 0usize;
+        let mut after: Option<u64> = None;
+        for (source, item) in placed {
+            let approval = matches!(item.kind, RunItemKind::ToolApproval { .. });
+            match source {
+                Some(index) if !approval => {
+                    let key = self.occurrence_of(kept);
+                    kept += 1;
+                    if was_hidden.contains(&index) {
+                        self.hidden.insert(key);
+                    } else {
+                        after = Some(key);
+                    }
+                }
+                Some(index) if was_hidden.contains(&index) => {}
+                _ => self.session_only.push((after, item)),
             }
         }
         // After a nested handoff the earlier items are summarized in the input.
@@ -2268,10 +2294,10 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
         }
     }
 
-    /// `items` with the approvals of earlier pauses back in their places, each item with its
-    /// index in `items` (`None` for such an approval). An approval raised again for a call that
-    /// is still undecided keeps its first place; one whose preceding item is gone is left out.
-    fn place_approvals(&self, items: &[RunItem]) -> Vec<(Option<usize>, RunItem)> {
+    /// `items` with the session-only items back in their places, each item with its index in
+    /// `items` (`None` for a session-only one). An approval raised again for a call that is still
+    /// undecided keeps its first place. Hidden items are included; [`public_items`](Self::public_items) leaves them out.
+    fn place_session_items(&self, items: &[RunItem]) -> Vec<(Option<usize>, RunItem)> {
         fn approval_call(item: &RunItem) -> Option<&str> {
             match &item.kind {
                 RunItemKind::ToolApproval { raw_item, .. } => Some(&raw_item.call_id),
@@ -2279,16 +2305,30 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             }
         }
         let mut again: HashSet<&str> = HashSet::new();
-        let mut placed = Vec::with_capacity(items.len() + self.earlier_approvals.len());
+        let mut placed = Vec::with_capacity(items.len() + self.session_only.len());
+        // A session-only item whose preceding item is gone takes the place of the session-only
+        // item before it, so the public history keeps it.
+        let present: HashSet<u64> = items.iter().filter_map(|i| i.occurrence.0).collect();
+        let mut anchor: Option<u64> = None;
+        let session_only: Vec<(Option<u64>, &RunItem)> = self
+            .session_only
+            .iter()
+            .map(|(key, item)| {
+                if key.is_none_or(|k| present.contains(&k)) {
+                    anchor = *key;
+                }
+                (anchor, item)
+            })
+            .collect();
         // A filter may repeat an item, so each place is filled once.
         let mut filled: HashSet<Option<u64>> = HashSet::new();
         let mut earlier_after = |key: Option<u64>, placed: &mut Vec<(Option<usize>, RunItem)>| {
             if !filled.insert(key) {
                 return;
             }
-            for (_, item) in self.earlier_approvals.iter().filter(|(k, _)| *k == key) {
+            for (_, item) in session_only.iter().filter(|(k, _)| *k == key) {
                 again.extend(approval_call(item));
-                placed.push((None, item.clone()));
+                placed.push((None, (*item).clone()));
             }
         };
         earlier_after(None, &mut placed);
@@ -2304,10 +2344,13 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
         placed
     }
 
-    /// `items` as results report them, with the approvals of earlier pauses in their places.
+    /// `items` as results report them: the public history, Python's `session_items`.
     fn public_items(&self, items: &[RunItem]) -> Vec<RunItem> {
-        self.place_approvals(items)
+        self.place_session_items(items)
             .into_iter()
+            .filter(|(source, item)| {
+                source.is_none() || !item.occurrence.0.is_some_and(|k| self.hidden.contains(&k))
+            })
             .map(|(_, item)| item)
             .collect()
     }
@@ -3333,7 +3376,8 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             },
             original_input: self.original_input.clone(),
             generated_items: self.generated_items.clone(),
-            resolved_approval_items: Vec::new(),
+            session_only_items: Vec::new(),
+            hidden_generated_items: Default::default(),
             model_responses: self.model_responses.clone(),
             usage: self.ctx.usage(),
             approvals: self.ctx.export_approvals(),
@@ -3442,10 +3486,18 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                     p
                 }),
         };
-        state.place_items(self.place_approvals(&self.generated_items));
+        state.place_items(
+            self.place_session_items(&self.generated_items),
+            &self.hidden,
+        );
+        let new_items = self.public_items(&self.generated_items);
+        // The canonical continuation is replayed whenever it differs from the public history,
+        // as Python's `generated_items != session_items`.
+        let replay_from_model_input_items =
+            self.model_history_diverged || self.model_items != new_items;
         RunResult {
             input: self.result_input(),
-            new_items: self.public_items(&self.generated_items),
+            new_items,
             raw_responses: self.model_responses.clone(),
             final_output,
             last_agent: self.current_agent.clone(),
@@ -3457,7 +3509,7 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             interruptions,
             agent_tool_invocation: self.agent_tool_invocation.clone(),
             model_input_items: self.model_items.clone(),
-            replay_from_model_input_items: self.model_history_diverged,
+            replay_from_model_input_items,
             nested_history_owned_items: self.nested_history_owned_items.clone(),
             state: Box::new(state),
         }
@@ -7131,7 +7183,10 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                 target_agent: new_agent.name.clone(),
             },
         );
-        self.push_item(output_item, Some(RunItemStreamEventName::HandoffOccured));
+        // Announced once the input filter has run: an output the filter leaves out is not part of
+        // the history, so Python never streams it.
+        self.push_item(output_item, None);
+        let output_key = self.occurrence_of(self.generated_items.len() - 1);
         // Set before the transfer hooks and filters run, so no checkpoint taken from here on
         // lets a resume skip the destination's check.
         if self.config.run_handoff_input_guardrails && !new_agent.input_guardrails.is_empty() {
@@ -7206,6 +7261,8 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             // `original_input = filtered.input_history`, also after a session run.
             self.prepared_input = None;
             self.model_prefix = filtered.input_history;
+            let old_public = self.place_session_items(&self.generated_items);
+            let filtered_pre_count = filtered.pre_handoff_items.len();
             let mut generated = filtered.pre_handoff_items.clone();
             generated.extend(filtered.new_items.clone());
             let mut model_items = filtered.pre_handoff_items;
@@ -7218,6 +7275,11 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                 .position(|i| i.occurrence.0.is_none_or(|k| !saved_keys.contains(&k)))
                 .unwrap_or(generated.len());
             self.generated_items = generated;
+            self.keep_public_history_through_filter(
+                old_public,
+                pre_handoff_count,
+                filtered_pre_count,
+            );
             self.model_items = model_items;
             self.model_history_diverged = true;
             self.nested_model_start = None;
@@ -7278,7 +7340,94 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                 self.server_sent_items = 0;
             }
         }
+        if let Some(output) = self
+            .generated_items
+            .iter()
+            .find(|item| item.occurrence.0 == Some(output_key))
+        {
+            self.emit_item(RunItemStreamEventName::HandoffOccured, output);
+        }
         Ok(NextStep::Handoff(new_agent))
+    }
+
+    /// After a handoff input filter replaced the generated items, keep the public history as
+    /// Python does: the earlier turns' items stay as they were (`old` is that history, each
+    /// item with its index in `pre_count`-split old generated items, `None` for a session-only
+    /// one), and only the current turn follows the filter. An earlier item the filter left out
+    /// or changed becomes session-only; an earlier item the filter added is hidden.
+    fn keep_public_history_through_filter(
+        &mut self,
+        old: Vec<(Option<usize>, RunItem)>,
+        pre_count: usize,
+        filtered_pre_count: usize,
+    ) {
+        // Every generated item gets its own key, so a copy the filter repeated is told apart.
+        // A nested history that forwarded the item once per copy owns each copy: the first
+        // ownership entry stays with the first copy and the next one moves to the new key.
+        let mut seen = HashSet::new();
+        for index in 0..self.generated_items.len() {
+            let key = self.occurrence_of(index);
+            if !seen.insert(key) {
+                self.next_occurrence += 1;
+                let fresh = self.next_occurrence;
+                self.generated_items[index].occurrence.0 = Some(fresh);
+                if let Some(owned) = self
+                    .nested_history_owned_items
+                    .iter_mut()
+                    .filter(|o| o.key == key)
+                    .nth(1)
+                {
+                    owned.key = fresh;
+                }
+            }
+        }
+        let filtered_pre =
+            &self.generated_items[..filtered_pre_count.min(self.generated_items.len())];
+        let mut survivors: HashSet<u64> = HashSet::new();
+        let mut session_only = Vec::new();
+        let mut after: Option<u64> = None;
+        for (source, item) in old {
+            match source {
+                Some(index) if index >= pre_count => {
+                    // The current turn follows the filter; its session-only items keep their
+                    // place while the item they follow is still there.
+                    break;
+                }
+                Some(_) if item.occurrence.0.is_some_and(|k| self.hidden.contains(&k)) => {}
+                Some(_) => {
+                    let survived = item.occurrence.0.filter(|key| {
+                        !survivors.contains(key)
+                            && filtered_pre
+                                .iter()
+                                .any(|i| i.occurrence.0 == Some(*key) && *i == item)
+                    });
+                    match survived {
+                        Some(key) => {
+                            survivors.insert(key);
+                            after = Some(key);
+                        }
+                        None => session_only.push((after, item)),
+                    }
+                }
+                None => session_only.push((after, item)),
+            }
+        }
+        let current: HashSet<u64> = self.generated_items[filtered_pre.len()..]
+            .iter()
+            .filter_map(|i| i.occurrence.0)
+            .collect();
+        session_only.extend(
+            self.session_only
+                .iter()
+                .filter(|(key, _)| key.is_some_and(|k| current.contains(&k)))
+                .cloned(),
+        );
+        self.hidden = self.generated_items[..filtered_pre.len()]
+            .iter()
+            .filter_map(|i| i.occurrence.0)
+            .filter(|key| !survivors.contains(key))
+            .collect();
+        self.session_only = session_only;
     }
 }
 

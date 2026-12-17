@@ -142,7 +142,9 @@ pub(super) fn ownership_to_wire(state: &RunState) -> Value {
             continue;
         };
         used[input_index] = true;
-        let index = state.session_index(index);
+        let Some(index) = state.session_index(index) else {
+            continue;
+        };
         refs.push(json!({"index": index, "digest": digest, "input_index": input_index}));
     }
     Value::Array(refs)

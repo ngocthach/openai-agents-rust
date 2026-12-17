@@ -52,17 +52,28 @@ Public API:
   `ProcessedResponseSnapshot.mcp_approval_digests`, `run_state::MCP_APPROVAL_SCHEMA_VERSION`: new
   fields/const (struct literals need `..Default::default()`). The unsupported-schema error now ends
   "The latest supported version is 1.27." as Python's does.
-- `RunState.resolved_approval_items`: new field (struct literals need `..Default::default()`);
-  `RunState::session_items()`: new.
+- `RunState.session_only_items` and `RunState.hidden_generated_items`: new fields (struct literals
+  need `..Default::default()`); `RunState::session_items()`: new.
 
 Behaviour:
 - Once an approval is decided, its item stays in its original place in `RunResult::new_items`, the
   error run data and the saved `session_items`, as in Python (it was dropped, so code that counts
   `new_items` after a resume sees one more item per approval). Saved `generated_items` and the model
-  input still leave it out, so the saved `session_items` can be longer than `generated_items`. A
-  handoff input filter that removes an approved call from `new_items` removes its approval with it
-  (Python keeps both), and a saved state whose response boundary could not be proven does not
-  restore decided approvals.
+  input still leave it out, so the saved `session_items` can be longer than `generated_items`.
+- A handoff input filter changes only what the next agent sees and the current turn's items, as in
+  Python: the earlier turns' items stay in `new_items`, `to_input_list()` and the saved
+  `session_items` as they were (they were dropped or replaced by the filter's version), and copies
+  the filter makes of earlier items stay out of them (`null` in `generated_session_item_indexes`).
+  The `handoff_occured` stream event is sent only when the filter keeps the handoff output.
+  `to_input_list_with(ToInputListMode::Normalized)` replays the continuation the next agent saw
+  whenever it differs from that history, as Python does. Restored states read their public
+  history from `session_items` and that index map; a map that does not place the generated items
+  in order makes `session_items` the whole public history, as it is in Python. Code that counts
+  `new_items` after a filtered handoff sees the earlier turns' items again.
+  Remaining difference: after a nested handoff (`nest_handoff_history`, or a filter that sets
+  `input_items`), Rust keeps the handoff call and output among the saved `generated_items` and in
+  the normalized input list, so the index map differs from Python's; `session_items`, `new_items`
+  and the default input list are the same, and either SDK resumes the other's state.
 - The handoff transfer message is `json.dumps`'s text, `{"assistant": "<name>"}` with a space and
   non-ASCII escaped, as Python sends it (it was compact JSON), also in realtime.
 - Approvals of native and custom tool calls are saved as the model's own call, without the `name`
