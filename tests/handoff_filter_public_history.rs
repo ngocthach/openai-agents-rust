@@ -418,6 +418,80 @@ async fn each_filtered_handoff_keeps_the_turns_before_it() {
     );
 }
 
+/// `<type or role>[:<call id>][=<output>]` of each stored session item.
+fn stored(items: &[openai_agents_sdk::InputItem]) -> Vec<String> {
+    input_kinds(items)
+        .into_iter()
+        .zip(items)
+        .map(
+            |(kind, item)| match item.0.get("output").and_then(Value::as_str) {
+                Some(output) => format!("{kind}={output}"),
+                None => kind,
+            },
+        )
+        .collect()
+}
+
+#[tokio::test]
+async fn the_session_stores_the_original_items_when_a_filter_copies_them() {
+    type Case = (fn() -> Agent<()>, &'static [&'static str]);
+    let cases: [Case; 2] = [
+        (
+            || handing_off(rewrite),
+            &[
+                "user",
+                "function_call:s",
+                "function_call_output:s=ok",
+                "message",
+                "function_call:h",
+                "function_call_output:h={\"assistant\": \"b\"}",
+                "message",
+            ],
+        ),
+        (
+            || two_handoffs(rewrite),
+            &[
+                "user",
+                "function_call:s",
+                "function_call_output:s=ok",
+                "function_call:h",
+                "function_call_output:h={\"assistant\": \"b\"}",
+                "function_call:s2",
+                "function_call_output:s2=ok",
+                "function_call:h2",
+                "function_call_output:h2={\"assistant\": \"c\"}",
+                "message",
+            ],
+        ),
+    ];
+    for (build, expected) in cases {
+        for streamed in [false, true] {
+            let agent = build();
+            let session: Arc<dyn Session> = Arc::new(InMemorySession::new("copies"));
+            let options = RunOptions::new(()).session(session.clone());
+            if streamed {
+                let mut run = Runner::run_streamed_with_options(&agent, "go", options);
+                {
+                    let mut source = std::pin::pin!(run.stream_events());
+                    while let Some(event) = source.next().await {
+                        event.unwrap();
+                    }
+                }
+                run.into_result().unwrap();
+            } else {
+                Runner::run_with_options(&agent, "go", options)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                stored(&session.get_items(None).await.unwrap()),
+                expected,
+                "streamed={streamed}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_rewritten_history_survives_a_pause_and_resume() {
     for json in [false, true] {

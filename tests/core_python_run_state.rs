@@ -516,6 +516,103 @@ async fn python_state_after_a_filtered_handoff_resumes_with_the_earlier_turns() 
     );
 }
 
+/// Approve the pending call of `wire` and resume it against a graph whose starting agent is
+/// `start` and which has a `File Agent`, reporting the result and how often `delete_file` ran.
+async fn approve_and_resume(wire: Value, start: &str) -> (Value, Vec<Value>, Vec<Value>, usize) {
+    let deleted = Arc::new(AtomicUsize::new(0));
+    let model = fake();
+    model.add_turn(vec![assistant_message("done")]);
+    let files = Arc::new(
+        Agent::<()>::new("File Agent")
+            .with_tool(counting_tool("delete_file", deleted.clone(), "deleted"))
+            .with_model_instance(model.clone()),
+    );
+    let mut state = RunState::from_json(wire).unwrap();
+    let item = state.get_interruptions()[0].clone();
+    state.approve(&item, false);
+    let result = if start == "File Agent" {
+        Runner::run(files.as_ref(), state).await.unwrap()
+    } else {
+        let start = Agent::<()>::new(start)
+            .with_tool(counting_tool("get_weather", Arc::default(), "sunny"))
+            .with_handoff(handoff(files))
+            .with_model_instance(model);
+        Runner::run(&start, state).await.unwrap()
+    };
+    let replay = |mode| {
+        result
+            .to_input_list_with(mode)
+            .into_iter()
+            .map(|i| i.0)
+            .collect::<Vec<_>>()
+    };
+    // Message ids are random per run; the rest identifies an item.
+    fn brief(item: &Value) -> Value {
+        let raw = item.get("raw_item").unwrap_or(item);
+        json!([
+            item.get("type").or(item.get("role")),
+            raw.get("call_id"),
+            raw.get("output"),
+            raw.get("content"),
+        ])
+    }
+    let saved = result.to_state().to_json().unwrap();
+    let session: Vec<Value> = saved["session_items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(brief)
+        .collect();
+    let new_items: Vec<Value> = result
+        .new_items
+        .iter()
+        .map(|i| brief(&serde_json::to_value(i).unwrap()))
+        .collect();
+    assert_eq!(new_items, session);
+    let preserve = replay(ToInputListMode::PreserveAll)
+        .iter()
+        .map(brief)
+        .collect();
+    let normalized = replay(ToInputListMode::Normalized)
+        .iter()
+        .map(brief)
+        .collect();
+    (
+        json!(session),
+        preserve,
+        normalized,
+        deleted.load(Ordering::SeqCst),
+    )
+}
+
+#[tokio::test]
+async fn python_state_without_a_usable_session_map_resumes_the_same_history() {
+    for (name, start) in [
+        ("interrupted_approval.json", "File Agent"),
+        ("filtered_handoff_interrupted.json", "Triage Agent"),
+    ] {
+        let original = fixture(name);
+        let expected = approve_and_resume(original.clone(), start).await;
+        assert_eq!(expected.3, 1, "{name}");
+        let mut missing = original.clone();
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("generated_session_item_indexes");
+        let mut reversed = original.clone();
+        if let Some(map) = reversed["generated_session_item_indexes"].as_array_mut() {
+            map.reverse();
+        }
+        for (label, wire) in [("missing", missing), ("reversed", reversed)] {
+            assert_eq!(
+                approve_and_resume(wire, start).await,
+                expected,
+                "{name} {label}"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_python_tool_invocation_ledger_is_read_and_rewritten() {
     let state = load("mixed_batch_interrupted.json");

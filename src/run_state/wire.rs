@@ -3151,31 +3151,56 @@ type SessionLayout = (Vec<(usize, RunItem)>, BTreeSet<usize>);
 /// The public history beyond the generated items, from `session_items` and the index map:
 /// the session-only items, each with the index of the generated item it comes before, and the
 /// generated items the session does not hold (a `null` entry). Python's public history is
-/// `session_items` itself, so when the map does not place the generated items in it in order
-/// (it is missing, invalid, or a filter reordered earlier items), every session item is
-/// session-only and every generated item hidden. Without `session_items` every generated item is
-/// public.
+/// `session_items` itself, and the layout always reproduces it. Without `session_items` every
+/// generated item is public.
 fn session_layout_from_wire(value: &Value, generated: &[RunItem]) -> Result<SessionLayout> {
     let Some(session) = value.get("session_items").and_then(Value::as_array) else {
         return Ok((Vec::new(), BTreeSet::new()));
     };
+    let raw_generated = value
+        .get("generated_items")
+        .and_then(Value::as_array)
+        .filter(|g| g.len() == generated.len());
+    // Python's reading: entries are distinct in-range indexes or null, and an entry whose items
+    // differ links nothing.
     let mapped: Option<Vec<Option<usize>>> = value
         .get("generated_session_item_indexes")
         .and_then(Value::as_array)
         .filter(|m| m.len() == generated.len())
         .and_then(|m| {
+            let mut used = BTreeSet::new();
             m.iter()
-                .map(|entry| match entry {
+                .enumerate()
+                .map(|(j, entry)| match entry {
                     Value::Null => Some(None),
-                    other => other
-                        .as_u64()
-                        .map(|i| i as usize)
-                        .filter(|i| *i < session.len())
-                        .map(Some),
+                    other => {
+                        let i = other.as_u64().map(|i| i as usize)?;
+                        (i < session.len() && used.insert(i)).then_some(())?;
+                        let same = raw_generated.is_none_or(|g| g[j] == session[i]);
+                        Some(same.then_some(i))
+                    }
                 })
                 .collect()
-        })
-        .filter(|m: &Vec<Option<usize>>| m.iter().flatten().is_sorted_by(|a, b| a < b));
+        });
+    // Generated items are kept in session order here. A map that is missing, invalid, or that a
+    // filter reordered links each generated item to the next equal session item instead; the
+    // public history is `session_items` either way.
+    let mapped = mapped
+        .filter(|m| m.iter().flatten().is_sorted_by(|a, b| a < b))
+        .or_else(|| {
+            let raw_generated = raw_generated?;
+            let mut next = 0;
+            Some(
+                raw_generated
+                    .iter()
+                    .map(|raw| {
+                        let found = (next..session.len()).find(|i| session[*i] == *raw)?;
+                        next = found + 1;
+                        Some(found)
+                    })
+                    .collect(),
+            )
+        });
     // A layout that matches the generated items one to one needs no session-only items.
     if session.len() == generated.len()
         && mapped
