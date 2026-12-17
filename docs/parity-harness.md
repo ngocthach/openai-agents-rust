@@ -21,7 +21,7 @@ PARITY_MODEL=gpt-5.6-luna bash parity/run.sh live all   # every scenario under p
 ```
 
 Live mode loads `OPENAI_API_KEY` from the repo's `.env` inside the runner only, uses
-`PARITY_MODEL` (default `gpt-6-luna`) and `max_output_tokens` 400 per call, and runs the
+`PARITY_MODEL` (default `gpt-6-luna`) and `max_output_tokens` 2000 per call in most scenarios, and runs the
 Rust tests one at a time. Results land in `parity/out/live/<scenario>/`: `py.json` and
 `rs.json` (the shape records), `verdict.txt` (failed assertions, empty on `OK`).
 
@@ -29,6 +29,14 @@ A live scenario is `parity/scenarios/live/<name>/py.py` (writes its record throu
 `parity/shape.py`), `expect.json` (assertions evaluated on each record, and the paths that
 must be equal across SDKs; see the docstring of `parity/compare_live.py`) and a
 `#[tokio::test] async fn <name>()` in `tests/parity_live.rs` writing the same keys.
+
+`mcp_tools` and `mcp_agent_approval` start `tests/fixtures/mock_mcp_server.py` over stdio with
+`python3`. `realtime_tool_call` is a text-only WebSocket session on the SDKs' default realtime
+model, not on `PARITY_MODEL`. Voice, sandbox and A2A have no live scenario.
+
+Known difference: for an MCP result with one text part, Python sends the tool output as a
+one-element content list and Rust as a plain string. The records keep both shapes
+(`tool_outputs`); the scenarios compare the text (`tool_output_texts`).
 
 The Python environment is `~/.cache/oars-build/py-venv` (`UV_PROJECT_ENVIRONMENT`), the Rust
 artifacts go to `~/.cache/oars-build/parity`. Capture mode uses `OPENAI_API_KEY=sk-parity-dummy`

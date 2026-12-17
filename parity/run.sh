@@ -4,7 +4,7 @@
 #
 #   parity/run.sh setup                 install the Python SDK into the uv cache environment
 #   parity/run.sh capture <name|all>    record and diff request payloads (no API calls)
-#   parity/run.sh live <name|all>       phase 4: real API runs (not wired yet)
+#   parity/run.sh live <name|all>       real API runs, with the key from .env
 set -euo pipefail
 
 RS_REPO=/Users/ngocthach/myGit/openai-agents-rust

@@ -1,0 +1,13 @@
+{
+  "each": {
+    "error": null,
+    "interruptions": [1, 0],
+    "asked": ["math.add"],
+    "tool_calls.names": ["add"],
+    "tool_outputs.len": 1,
+    "final_output": {"contains": "4124"},
+    "usage.requests": 2,
+    "new_item_types_stable": {"contains": "tool_approval_item"}
+  },
+  "across": ["tool_calls", "tool_output_texts", "usage.requests", "new_item_types_stable"]
+}

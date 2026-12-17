@@ -683,3 +683,232 @@ async fn unsupported_param() {
     shape.extra("outcome", json!(outcome));
     shape.write();
 }
+
+/// The stdio MCP server both SDKs use, limited to its `add` tool.
+#[cfg(feature = "mcp")]
+fn math_server() -> Arc<dyn openai_agents_sdk::mcp::MCPServer> {
+    use openai_agents_sdk::mcp::{MCPServerStdio, MCPServerStdioParams, create_static_tool_filter};
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/mock_mcp_server.py"
+    );
+    Arc::new(
+        MCPServerStdio::new(
+            "math",
+            MCPServerStdioParams {
+                command: "python3".into(),
+                args: vec![script.into()],
+                ..Default::default()
+            },
+        )
+        .with_tool_filter(create_static_tool_filter(Some(vec!["add".into()]), None)),
+    )
+}
+
+#[cfg(feature = "mcp")]
+fn calculator(server: Arc<dyn openai_agents_sdk::mcp::MCPServer>) -> Agent<()> {
+    Agent::<()>::new("Calculator")
+        .with_instructions("Always use the add tool for sums. Reply with the number only.")
+        .with_model(model())
+        .with_model_settings(settings(2000))
+        .with_mcp_server(server)
+}
+
+/// Record each tool output as sent to the model, and its text alone: the SDKs shape a lone
+/// text result differently (docs/parity-harness.md), so only the text is compared.
+#[cfg(feature = "mcp")]
+fn record_tool_outputs(shape: &mut Shape, result: &RunResult<()>) {
+    let outputs: Vec<Value> = result
+        .new_items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            openai_agents_sdk::items::RunItemKind::ToolCallOutput { raw_item, .. } => {
+                Some(raw_item["output"].clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let texts: Vec<String> = outputs
+        .iter()
+        .map(|output| match output {
+            Value::String(text) => text.clone(),
+            Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect(),
+            other => other.to_string(),
+        })
+        .collect();
+    shape.extra("tool_outputs", json!(outputs));
+    shape.extra("tool_output_texts", json!(texts));
+}
+
+#[cfg(feature = "mcp")]
+#[tokio::test]
+async fn mcp_tools() {
+    if !enabled() {
+        return;
+    }
+    let mut shape = Shape::new("mcp_tools");
+    let server = math_server();
+    server.connect().await.unwrap();
+    let agent = calculator(server.clone());
+    let result = record(&mut shape, Runner::run(&agent, "What is 1719 + 2405?")).await;
+    if let Some(result) = result {
+        record_tool_outputs(&mut shape, &result);
+    }
+    server.cleanup().await.unwrap();
+    shape.write();
+}
+
+#[cfg(feature = "mcp")]
+#[tokio::test]
+async fn mcp_agent_approval() {
+    use openai_agents_sdk::agent::MCPConfig;
+    use openai_agents_sdk::mcp::MCPToolApprovalPolicy;
+
+    if !enabled() {
+        return;
+    }
+    let mut shape = Shape::new("mcp_agent_approval");
+    let asked = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+    let seen = asked.clone();
+    let server = math_server();
+    server.connect().await.unwrap();
+    let policy = MCPToolApprovalPolicy::callback(move |_ctx, server, tool| {
+        seen.lock()
+            .unwrap()
+            .insert(format!("{}.{}", server.name(), tool.name));
+        async move { tool.name == "add" }
+    });
+    let config = MCPConfig::<()>::default().with_tool_needs_approval(policy);
+    let agent = calculator(server.clone()).with_mcp_config(config);
+    let mut interruptions = Vec::new();
+    let outcome: Result<RunResult<()>, AgentsError> = async {
+        let mut result = Runner::run(&agent, "What is 1719 + 2405?").await?;
+        interruptions.push(result.interruptions.len());
+        while !result.interruptions.is_empty() {
+            let stored = result.to_state().to_json_string()?;
+            let mut state = RunState::from_json_str(&stored)?;
+            for item in state.get_interruptions() {
+                state.approve(&item, false);
+            }
+            result = Runner::run(&agent, state).await?;
+            interruptions.push(result.interruptions.len());
+        }
+        Ok(result)
+    }
+    .await;
+    match outcome {
+        Ok(result) => {
+            shape.result(&result);
+            record_tool_outputs(&mut shape, &result);
+        }
+        Err(e) => shape.error(&e),
+    }
+    shape.extra("interruptions", json!(interruptions));
+    shape.extra("asked", json!(*asked.lock().unwrap()));
+    server.cleanup().await.unwrap();
+    shape.write();
+}
+
+#[cfg(feature = "realtime")]
+#[tokio::test]
+async fn realtime_tool_call() {
+    use openai_agents_sdk::realtime::{
+        RealtimeAgent, RealtimeItem, RealtimeModelEvent, RealtimeRunner, RealtimeSessionEvent,
+        RealtimeSessionModelSettings,
+    };
+
+    if !enabled() {
+        return;
+    }
+    let mut shape = Shape::new("realtime_tool_call");
+    let weather = FunctionTool::new(
+        "get_weather",
+        "Get the current weather for a city",
+        |_ctx, args: CityArgs| async move {
+            Ok(format!(
+                "The weather in {} is 17 degrees and foggy",
+                args.city
+            ))
+        },
+    );
+    let agent = RealtimeAgent::<()>::new("Assistant")
+        .with_instructions(
+            "Always use the get_weather tool for weather. Answer in one short sentence.",
+        )
+        .with_tool(weather)
+        .with_model_settings(
+            RealtimeSessionModelSettings::new()
+                .with_output_modalities(["text"])
+                .without_turn_detection(),
+        )
+        .into_arc();
+    let mut errors: Vec<String> = Vec::new();
+    let mut calls: Vec<Value> = Vec::new();
+    let mut outputs: Vec<String> = Vec::new();
+    let mut starts = 0;
+    let mut text = String::new();
+    let outcome: Result<Vec<Value>, AgentsError> = async {
+        let session = RealtimeRunner::new(agent).run(()).await?;
+        session
+            .send_message("What is the weather in Oakland?")
+            .await?;
+        let converse = async {
+            while let Some(event) = session.recv().await {
+                match event {
+                    RealtimeSessionEvent::AgentStart { .. } => starts += 1,
+                    RealtimeSessionEvent::ToolStart {
+                        tool, arguments, ..
+                    } => {
+                        let arguments: Value = serde_json::from_str(&arguments).unwrap();
+                        calls.push(json!({"name": tool.name, "arguments": arguments}));
+                    }
+                    RealtimeSessionEvent::ToolEnd { output, .. } => {
+                        outputs.push(output.to_model_string());
+                    }
+                    // Only the text that follows the tool's result is the answer.
+                    RealtimeSessionEvent::RawModelEvent {
+                        data: RealtimeModelEvent::OutputTextDelta { delta, .. },
+                        ..
+                    } if !outputs.is_empty() => text.push_str(&delta),
+                    RealtimeSessionEvent::Error { error, .. } => {
+                        errors.push(error.to_string().chars().take(200).collect());
+                        return;
+                    }
+                    RealtimeSessionEvent::AgentEnd { .. } if !text.is_empty() => return,
+                    _ => {}
+                }
+            }
+        };
+        if tokio::time::timeout(std::time::Duration::from_secs(60), converse)
+            .await
+            .is_err()
+        {
+            return Err(AgentsError::user("the realtime turn did not finish"));
+        }
+        let history = session
+            .history()
+            .iter()
+            .map(|item| match item {
+                RealtimeItem::Message(m) => json!(["message", m.role, null]),
+                RealtimeItem::FunctionCall(c) => json!(["function_call", null, c.status]),
+            })
+            .collect();
+        session.close().await?;
+        Ok(history)
+    }
+    .await;
+    match outcome {
+        Ok(history) => shape.extra("history", json!(history)),
+        Err(e) => shape.error(&e),
+    }
+    shape.extra("model", json!("default"));
+    shape.extra("errors", json!(errors));
+    shape.extra(
+        "event_counts",
+        json!({"agent_start": starts, "tool_start": calls.len(), "tool_end": outputs.len()}),
+    );
+    shape.extra("tool_calls", json!(calls));
+    shape.extra("tool_outputs", json!(outputs));
+    shape.extra("final_output", json!(text));
+    shape.write();
+}

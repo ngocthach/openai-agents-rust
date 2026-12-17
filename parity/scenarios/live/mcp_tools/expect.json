@@ -1,0 +1,10 @@
+{
+  "each": {
+    "error": null,
+    "tool_calls.names": ["add"],
+    "tool_calls.0.arguments": {"a": 1719, "b": 2405},
+    "final_output": {"contains": "4124"},
+    "usage.requests": 2
+  },
+  "across": ["tool_calls", "tool_output_texts", "usage.requests", "new_item_types_stable", "input_list_len"]
+}

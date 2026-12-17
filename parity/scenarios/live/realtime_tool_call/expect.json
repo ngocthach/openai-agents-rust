@@ -1,0 +1,9 @@
+{
+  "each": {
+    "error": null,
+    "errors": [],
+    "tool_calls": [{"name": "get_weather", "arguments": {"city": "Oakland"}}],
+    "final_output": {"contains": "17"}
+  },
+  "across": ["tool_outputs", "event_counts", "history"]
+}
