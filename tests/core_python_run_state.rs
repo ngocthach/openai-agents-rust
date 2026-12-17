@@ -981,16 +981,35 @@ async fn write_rust_states_for_the_python_consumer() {
     write("rust_second_turn_interrupted.json", &result.to_state());
 
     // 6. A nested handoff (through the handoff's filter, then through the run config with a
-    // message the nested history forwards), paused by the next agent.
-    fn nest(
-        data: openai_agents_sdk::handoffs::HandoffInputData,
-    ) -> openai_agents_sdk::handoffs::HandoffInputData {
+    // message the nested history forwards), and a filter that gives the next agent the message
+    // and a redacted handoff output as its input items, each paused by the next agent.
+    use openai_agents_sdk::handoffs::HandoffInputData;
+    fn nest(data: HandoffInputData) -> HandoffInputData {
         openai_agents_sdk::extensions::handoff_filters::nest_handoff_history(data, None)
     }
-    for (name, through_config) in [
-        ("rust_nested_filter_handoff_interrupted.json", false),
-        ("rust_nested_forwarded_handoff_interrupted.json", true),
+    fn partial_input(mut data: HandoffInputData) -> HandoffInputData {
+        let message = data.new_items[0].clone();
+        let mut output = data.new_items[2].clone();
+        if let RunItemKind::HandoffOutput { raw_item, .. } = &mut output.kind {
+            raw_item.0["output"] = json!("REDACTED");
+        }
+        data.input_items = Some(vec![message, output]);
+        data
+    }
+    for (name, filter, through_config) in [
+        (
+            "rust_nested_filter_handoff_interrupted.json",
+            Some(nest as fn(HandoffInputData) -> HandoffInputData),
+            false,
+        ),
+        ("rust_nested_forwarded_handoff_interrupted.json", None, true),
+        (
+            "rust_partial_input_handoff_interrupted.json",
+            Some(partial_input as fn(HandoffInputData) -> HandoffInputData),
+            false,
+        ),
     ] {
+        let said = filter.is_none() || name.contains("partial");
         let model = fake();
         model.add_turn(vec![openai_agents_sdk::testing::function_call_with_id(
             "get_weather",
@@ -1002,7 +1021,7 @@ async fn write_rust_states_for_the_python_consumer() {
             "{}",
             "call_rust_handoff_2",
         )];
-        if through_config {
+        if said {
             handing_off.insert(
                 0,
                 assistant_message_with_id("Passing you to files.", "msg_rust_nested_1"),
@@ -1023,10 +1042,9 @@ async fn write_rust_states_for_the_python_consumer() {
                 ))
                 .with_model_instance(model.clone()),
         );
-        let to_files = if through_config {
-            handoff(files)
-        } else {
-            handoff(files).with_input_filter(nest)
+        let to_files = match filter {
+            Some(filter) => handoff(files).with_input_filter(filter),
+            None => handoff(files),
         };
         let triage = Agent::<()>::new("Triage Agent")
             .with_tool(counting_tool(

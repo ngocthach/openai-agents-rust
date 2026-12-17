@@ -849,6 +849,178 @@ async fn a_snapshot_that_recorded_where_the_continuation_starts_still_resumes() 
     assert_eq!(saved["generated_session_item_indexes"], json!([4, 6, 7]));
 }
 
+/// `<type or role>[:<call id>][=<output>]` of an input item.
+fn input_brief(item: &openai_agents_sdk::InputItem) -> String {
+    let value = &item.0;
+    let kind = value
+        .get("type")
+        .or(value.get("role"))
+        .and_then(Value::as_str);
+    let mut out = kind.unwrap_or("?").to_string();
+    if let Some(id) = value.get("call_id").and_then(Value::as_str) {
+        out.push_str(&format!(":{id}"));
+    }
+    if let Some(output) = value.get("output").and_then(Value::as_str) {
+        out.push_str(&format!("={output}"));
+    }
+    out
+}
+
+/// The next agent sees the message said before the handoff and a redacted handoff output, while
+/// the history keeps the originals.
+fn partial_input(mut data: HandoffInputData) -> HandoffInputData {
+    let message = data.new_items[0].clone();
+    let mut output = data.new_items[2].clone();
+    if let RunItemKind::HandoffOutput { raw_item, .. } = &mut output.kind {
+        raw_item.0["output"] = json!("REDACTED");
+    }
+    data.input_items = Some(vec![message, output]);
+    data
+}
+
+#[tokio::test]
+async fn a_paused_rewritten_handoff_with_a_session_saves_each_item_once() {
+    // Expected values are what Python reports for the same runs, resumed through JSON.
+    let weather = "function_call_output:w=The weather in Paris is sunny.";
+    let transfer = "function_call_output:h={\"assistant\": \"File Agent\"}";
+    let store_paused = vec![
+        "user",
+        "function_call:w",
+        weather,
+        "message",
+        "function_call:h",
+        transfer,
+        "function_call:d",
+    ];
+    let mut store = store_paused.clone();
+    store.extend(["function_call_output:d=deleted /tmp/x", "message"]);
+    for (partial, json) in [(false, false), (false, true), (true, false), (true, true)] {
+        let label = format!("partial={partial} json={json}");
+        let files_model = model(vec![
+            vec![function_call_with_id("delete_file", r#"{"x":"1"}"#, "d")],
+            vec![assistant_message("bye")],
+        ]);
+        let files = Arc::new(
+            Agent::<()>::new("File Agent")
+                .with_tool(tool("delete_file", "deleted /tmp/x", true))
+                .with_model_instance(files_model.clone()),
+        );
+        let to_files = if partial {
+            Handoff::new(files).with_input_filter(partial_input)
+        } else {
+            Handoff::new(files)
+        };
+        let triage = Agent::<()>::new("Triage Agent")
+            .with_tool(tool("get_weather", "The weather in Paris is sunny.", false))
+            .with_handoff(to_files)
+            .with_model_instance(model(vec![
+                vec![function_call_with_id("get_weather", r#"{"x":"1"}"#, "w")],
+                vec![
+                    assistant_message("passing"),
+                    function_call_with_id("transfer_to_file_agent", "{}", "h"),
+                ],
+            ]));
+        let session: Arc<dyn Session> = Arc::new(InMemorySession::new("rewritten"));
+        let options = || {
+            RunOptions::new(())
+                .session(session.clone())
+                .run_config(RunConfig::<()> {
+                    nest_handoff_history: !partial,
+                    ..Default::default()
+                })
+        };
+        let paused = Runner::run_with_options(&triage, "go", options())
+            .await
+            .unwrap();
+        let saved = paused.to_state().to_json().unwrap();
+        let (generated, map) = if partial {
+            (
+                vec![
+                    "tool_call:w",
+                    "tool_call_output:w=The weather in Paris is sunny.",
+                    "message_output",
+                    "handoff_output:h=REDACTED",
+                    "tool_call:d",
+                    "tool_approval:d",
+                ],
+                json!([0, 1, 2, null, 5, 6]),
+            )
+        } else {
+            (vec!["tool_call:d", "tool_approval:d"], json!([5, 6]))
+        };
+        assert_eq!(listed(&saved, "generated_items"), generated, "{label}");
+        assert_eq!(saved["generated_session_item_indexes"], map, "{label}");
+        let stored = |items: Vec<openai_agents_sdk::InputItem>| -> Vec<String> {
+            items.iter().map(input_brief).collect()
+        };
+        assert_eq!(
+            stored(session.get_items(None).await.unwrap()),
+            store_paused,
+            "{label}"
+        );
+
+        let mut state = paused.to_state();
+        if json {
+            state = RunState::from_json(state.to_json().unwrap()).unwrap();
+        }
+        let item = state.get_interruptions()[0].clone();
+        state.approve(&item, false);
+        let done = Runner::run_with_options(&triage, state, options())
+            .await
+            .unwrap();
+        let briefs = |items: &[openai_agents_sdk::InputItem]| -> Vec<String> {
+            items.iter().map(input_brief).collect()
+        };
+        let (start, continued): (Vec<&str>, Vec<&str>) = if partial {
+            (
+                vec!["user", "function_call:w", weather, "message"],
+                vec!["function_call_output:h=REDACTED"],
+            )
+        } else {
+            (vec!["assistant", "message", "assistant"], vec![])
+        };
+        let mut expected_input = start.clone();
+        expected_input.extend(&continued);
+        expected_input.extend(["function_call:d", "function_call_output:d=deleted /tmp/x"]);
+        assert_eq!(
+            briefs(&files_model.last_call().unwrap().input),
+            expected_input,
+            "{label}"
+        );
+        let mut normalized = expected_input.clone();
+        normalized.push("message");
+        assert_eq!(
+            briefs(&done.to_input_list_with(ToInputListMode::Normalized)),
+            normalized,
+            "{label}"
+        );
+        let mut full: Vec<&str> = if partial {
+            vec!["user", "function_call:w", weather, "message"]
+        } else {
+            vec![
+                "assistant",
+                "message",
+                "assistant",
+                "function_call:w",
+                weather,
+            ]
+        };
+        full.extend([
+            "function_call:h",
+            transfer,
+            "function_call:d",
+            "function_call_output:d=deleted /tmp/x",
+            "message",
+        ]);
+        assert_eq!(briefs(&done.to_input_list()), full, "{label}");
+        assert_eq!(
+            stored(session.get_items(None).await.unwrap()),
+            store,
+            "{label}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_filter_that_reorders_earlier_items_keeps_their_original_order() {
     fn reverse(mut data: HandoffInputData) -> HandoffInputData {

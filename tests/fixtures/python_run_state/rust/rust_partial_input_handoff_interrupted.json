@@ -1,0 +1,622 @@
+{
+  "$schemaVersion": "1.26",
+  "auto_previous_response_id": false,
+  "context": {
+    "approvals": {},
+    "context": null,
+    "context_meta": {
+      "omitted": false,
+      "original_type": "none",
+      "requires_deserializer": false,
+      "serialized_via": "none"
+    },
+    "function_tool_approvals": [],
+    "tool_invocations": {
+      "call_rust_delete_4": {
+        "approval_scope": "1f7953a6d493b5ba202ce0159596ce6f6324ae8f0af83dacc42ea570f1623f18",
+        "completed": false,
+        "executed": false,
+        "fingerprint": "f4c2c291af61dbf373285217d26af40a9d9624359666b5ed86a92e666b31ff62",
+        "type": "function_call"
+      },
+      "call_rust_handoff_2": {
+        "approval_scope": "0374bd70647cc567b135e61d6e30e05bf55d0759e7eb78b0c07b12019c9ae2ec",
+        "completed": true,
+        "executed": true,
+        "fingerprint": "9218d691bf3569aa899f7fc9b660e1468b55da57ca6471e74c05aadbf0f6634f",
+        "type": "function_call"
+      },
+      "call_rust_weather_3": {
+        "approval_scope": "ebfaafc0dd470214bab3421e81676cb703ed4adbebb486804c7298f6ed89cf6a",
+        "completed": true,
+        "executed": true,
+        "fingerprint": "7f220bc6faa34fa316c01ccbc21eeae66c8f64565693d22a721959b1e10a7172",
+        "type": "function_call"
+      }
+    },
+    "usage": {
+      "input_tokens": 30,
+      "input_tokens_details": [
+        {
+          "cache_write_tokens": 0,
+          "cache_write_tokens_details": null,
+          "cached_tokens": 0
+        }
+      ],
+      "output_tokens": 15,
+      "output_tokens_details": [
+        {
+          "reasoning_tokens": 0
+        }
+      ],
+      "request_usage_entries": [
+        {
+          "input_tokens": 10,
+          "input_tokens_details": {
+            "cache_write_tokens": 0,
+            "cache_write_tokens_details": null,
+            "cached_tokens": 0
+          },
+          "output_tokens": 5,
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "total_tokens": 15
+        },
+        {
+          "input_tokens": 10,
+          "input_tokens_details": {
+            "cache_write_tokens": 0,
+            "cache_write_tokens_details": null,
+            "cached_tokens": 0
+          },
+          "output_tokens": 5,
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "total_tokens": 15
+        },
+        {
+          "input_tokens": 10,
+          "input_tokens_details": {
+            "cache_write_tokens": 0,
+            "cache_write_tokens_details": null,
+            "cached_tokens": 0
+          },
+          "output_tokens": 5,
+          "output_tokens_details": {
+            "reasoning_tokens": 0
+          },
+          "total_tokens": 15
+        }
+      ],
+      "requests": 3,
+      "total_tokens": 45
+    }
+  },
+  "conversation_id": null,
+  "current_agent": {
+    "name": "File Agent"
+  },
+  "current_response_generated_item_ownership": {
+    "end": 6,
+    "interruptions": [
+      5
+    ],
+    "start": 4
+  },
+  "current_step": {
+    "data": {
+      "interruptions": [
+        {
+          "agent": {
+            "name": "File Agent"
+          },
+          "raw_item": {
+            "arguments": "{\"path\":\"/tmp/paris.txt\"}",
+            "call_id": "call_rust_delete_4",
+            "name": "delete_file",
+            "type": "function_call"
+          },
+          "tool_name": "delete_file",
+          "tool_origin": {
+            "type": "function"
+          },
+          "type": "tool_approval_item"
+        }
+      ]
+    },
+    "type": "next_step_interruption"
+  },
+  "current_turn": 3,
+  "current_turn_persisted_item_count": 0,
+  "generated_items": [
+    {
+      "agent": {
+        "name": "Triage Agent"
+      },
+      "description": "get_weather",
+      "raw_item": {
+        "arguments": "{\"city\":\"Paris\"}",
+        "call_id": "call_rust_weather_3",
+        "name": "get_weather",
+        "type": "function_call"
+      },
+      "tool_origin": {
+        "type": "function"
+      },
+      "type": "tool_call_item"
+    },
+    {
+      "agent": {
+        "name": "Triage Agent"
+      },
+      "output": "sunny",
+      "raw_item": {
+        "call_id": "call_rust_weather_3",
+        "output": "sunny",
+        "type": "function_call_output"
+      },
+      "tool_origin": {
+        "type": "function"
+      },
+      "type": "tool_call_output_item"
+    },
+    {
+      "agent": {
+        "name": "Triage Agent"
+      },
+      "raw_item": {
+        "content": [
+          {
+            "annotations": [],
+            "text": "Passing you to files.",
+            "type": "output_text"
+          }
+        ],
+        "id": "msg_rust_nested_1",
+        "role": "assistant",
+        "status": "completed",
+        "type": "message"
+      },
+      "type": "message_output_item"
+    },
+    {
+      "agent": {
+        "name": "Triage Agent"
+      },
+      "raw_item": {
+        "call_id": "call_rust_handoff_2",
+        "output": "REDACTED",
+        "type": "function_call_output"
+      },
+      "source_agent": {
+        "name": "Triage Agent"
+      },
+      "target_agent": {
+        "name": "File Agent"
+      },
+      "type": "handoff_output_item"
+    },
+    {
+      "agent": {
+        "name": "File Agent"
+      },
+      "description": "delete_file",
+      "raw_item": {
+        "arguments": "{\"path\":\"/tmp/paris.txt\"}",
+        "call_id": "call_rust_delete_4",
+        "name": "delete_file",
+        "type": "function_call"
+      },
+      "tool_origin": {
+        "type": "function"
+      },
+      "type": "tool_call_item"
+    },
+    {
+      "agent": {
+        "name": "File Agent"
+      },
+      "raw_item": {
+        "arguments": "{\"path\":\"/tmp/paris.txt\"}",
+        "call_id": "call_rust_delete_4",
+        "name": "delete_file",
+        "type": "function_call"
+      },
+      "tool_name": "delete_file",
+      "tool_origin": {
+        "type": "function"
+      },
+      "type": "tool_approval_item"
+    }
+  ],
+  "generated_prompt_cache_key": null,
+  "generated_session_item_indexes": [
+    0,
+    1,
+    2,
+    null,
+    5,
+    6
+  ],
+  "input_guardrail_results": [],
+  "last_model_response": {
+    "output": [
+      {
+        "arguments": "{\"path\":\"/tmp/paris.txt\"}",
+        "call_id": "call_rust_delete_4",
+        "name": "delete_file",
+        "type": "function_call"
+      }
+    ],
+    "request_id": null,
+    "response_id": "resp_fake_3",
+    "usage": {
+      "input_tokens": 10,
+      "input_tokens_details": [
+        {
+          "cache_write_tokens": 0,
+          "cache_write_tokens_details": null,
+          "cached_tokens": 0
+        }
+      ],
+      "output_tokens": 5,
+      "output_tokens_details": [
+        {
+          "reasoning_tokens": 0
+        }
+      ],
+      "request_usage_entries": [],
+      "requests": 1,
+      "total_tokens": 15
+    }
+  },
+  "last_processed_response": {
+    "apply_patch_actions": [],
+    "computer_actions": [],
+    "custom_tool_actions": [],
+    "functions": [
+      {
+        "tool": {
+          "description": "delete_file",
+          "lookupKey": {
+            "kind": "bare",
+            "name": "delete_file"
+          },
+          "name": "delete_file",
+          "paramsJsonSchema": {
+            "additionalProperties": false,
+            "properties": {},
+            "required": [],
+            "type": "object"
+          }
+        },
+        "tool_call": {
+          "arguments": "{\"path\":\"/tmp/paris.txt\"}",
+          "call_id": "call_rust_delete_4",
+          "name": "delete_file",
+          "type": "function_call"
+        }
+      }
+    ],
+    "handoffs": [],
+    "interruptions": [
+      {
+        "agent": {
+          "name": "File Agent"
+        },
+        "raw_item": {
+          "arguments": "{\"path\":\"/tmp/paris.txt\"}",
+          "call_id": "call_rust_delete_4",
+          "name": "delete_file",
+          "type": "function_call"
+        },
+        "tool_name": "delete_file",
+        "tool_origin": {
+          "type": "function"
+        },
+        "type": "tool_approval_item"
+      }
+    ],
+    "local_shell_actions": [],
+    "mcp_approval_requests": [],
+    "mcp_tool_bindings": {},
+    "new_items": [
+      {
+        "agent": {
+          "name": "File Agent"
+        },
+        "description": "delete_file",
+        "raw_item": {
+          "arguments": "{\"path\":\"/tmp/paris.txt\"}",
+          "call_id": "call_rust_delete_4",
+          "name": "delete_file",
+          "type": "function_call"
+        },
+        "tool_origin": {
+          "type": "function"
+        },
+        "type": "tool_call_item"
+      }
+    ],
+    "shell_actions": [],
+    "tools_used": [
+      "delete_file"
+    ]
+  },
+  "max_turns": 10,
+  "model_responses": [
+    {
+      "output": [
+        {
+          "arguments": "{\"city\":\"Paris\"}",
+          "call_id": "call_rust_weather_3",
+          "name": "get_weather",
+          "type": "function_call"
+        }
+      ],
+      "request_id": null,
+      "response_id": "resp_fake_1",
+      "usage": {
+        "input_tokens": 10,
+        "input_tokens_details": [
+          {
+            "cache_write_tokens": 0,
+            "cache_write_tokens_details": null,
+            "cached_tokens": 0
+          }
+        ],
+        "output_tokens": 5,
+        "output_tokens_details": [
+          {
+            "reasoning_tokens": 0
+          }
+        ],
+        "request_usage_entries": [],
+        "requests": 1,
+        "total_tokens": 15
+      }
+    },
+    {
+      "output": [
+        {
+          "content": [
+            {
+              "annotations": [],
+              "text": "Passing you to files.",
+              "type": "output_text"
+            }
+          ],
+          "id": "msg_rust_nested_1",
+          "role": "assistant",
+          "status": "completed",
+          "type": "message"
+        },
+        {
+          "arguments": "{}",
+          "call_id": "call_rust_handoff_2",
+          "name": "transfer_to_file_agent",
+          "type": "function_call"
+        }
+      ],
+      "request_id": null,
+      "response_id": "resp_fake_2",
+      "usage": {
+        "input_tokens": 10,
+        "input_tokens_details": [
+          {
+            "cache_write_tokens": 0,
+            "cache_write_tokens_details": null,
+            "cached_tokens": 0
+          }
+        ],
+        "output_tokens": 5,
+        "output_tokens_details": [
+          {
+            "reasoning_tokens": 0
+          }
+        ],
+        "request_usage_entries": [],
+        "requests": 1,
+        "total_tokens": 15
+      }
+    },
+    {
+      "output": [
+        {
+          "arguments": "{\"path\":\"/tmp/paris.txt\"}",
+          "call_id": "call_rust_delete_4",
+          "name": "delete_file",
+          "type": "function_call"
+        }
+      ],
+      "request_id": null,
+      "response_id": "resp_fake_3",
+      "usage": {
+        "input_tokens": 10,
+        "input_tokens_details": [
+          {
+            "cache_write_tokens": 0,
+            "cache_write_tokens_details": null,
+            "cached_tokens": 0
+          }
+        ],
+        "output_tokens": 5,
+        "output_tokens_details": [
+          {
+            "reasoning_tokens": 0
+          }
+        ],
+        "request_usage_entries": [],
+        "requests": 1,
+        "total_tokens": 15
+      }
+    }
+  ],
+  "nested_history_owned_session_item_refs": [],
+  "no_active_agent_run": true,
+  "original_input": [
+    {
+      "content": "Weather in Paris, then delete the file",
+      "role": "user"
+    }
+  ],
+  "output_guardrail_results": [],
+  "pending_input": [],
+  "previous_response_id": null,
+  "reasoning_item_id_policy": null,
+  "rust": {
+    "approval_capabilities": {
+      "call_rust_delete_4": {
+        "agent": "File Agent",
+        "fingerprint": "ad4f961519511dbe36906cb43018f552d873120770e087b3f16e37a717d5d062",
+        "tool_key": "delete_file"
+      }
+    },
+    "final_output": null,
+    "input_saved_to_session": false,
+    "model_input_start": 0,
+    "nested_agent_tool_states": {},
+    "pending_tool_processing": true,
+    "server_conversation": {
+      "accepted_input_ids": [],
+      "sent_item_fingerprints": [],
+      "server_item_ids": [],
+      "server_output_fingerprints": [],
+      "server_tool_call_ids": []
+    },
+    "server_input_sent": false,
+    "server_sent_items": 0,
+    "session_saved_items": 4,
+    "turn_start_index": 4,
+    "withheld_output_call_ids": []
+  },
+  "session_items": [
+    {
+      "agent": {
+        "name": "Triage Agent"
+      },
+      "description": "get_weather",
+      "raw_item": {
+        "arguments": "{\"city\":\"Paris\"}",
+        "call_id": "call_rust_weather_3",
+        "name": "get_weather",
+        "type": "function_call"
+      },
+      "tool_origin": {
+        "type": "function"
+      },
+      "type": "tool_call_item"
+    },
+    {
+      "agent": {
+        "name": "Triage Agent"
+      },
+      "output": "sunny",
+      "raw_item": {
+        "call_id": "call_rust_weather_3",
+        "output": "sunny",
+        "type": "function_call_output"
+      },
+      "tool_origin": {
+        "type": "function"
+      },
+      "type": "tool_call_output_item"
+    },
+    {
+      "agent": {
+        "name": "Triage Agent"
+      },
+      "raw_item": {
+        "content": [
+          {
+            "annotations": [],
+            "text": "Passing you to files.",
+            "type": "output_text"
+          }
+        ],
+        "id": "msg_rust_nested_1",
+        "role": "assistant",
+        "status": "completed",
+        "type": "message"
+      },
+      "type": "message_output_item"
+    },
+    {
+      "agent": {
+        "name": "Triage Agent"
+      },
+      "raw_item": {
+        "arguments": "{}",
+        "call_id": "call_rust_handoff_2",
+        "name": "transfer_to_file_agent",
+        "type": "function_call"
+      },
+      "type": "handoff_call_item"
+    },
+    {
+      "agent": {
+        "name": "Triage Agent"
+      },
+      "raw_item": {
+        "call_id": "call_rust_handoff_2",
+        "output": "{\"assistant\": \"File Agent\"}",
+        "type": "function_call_output"
+      },
+      "source_agent": {
+        "name": "Triage Agent"
+      },
+      "target_agent": {
+        "name": "File Agent"
+      },
+      "type": "handoff_output_item"
+    },
+    {
+      "agent": {
+        "name": "File Agent"
+      },
+      "description": "delete_file",
+      "raw_item": {
+        "arguments": "{\"path\":\"/tmp/paris.txt\"}",
+        "call_id": "call_rust_delete_4",
+        "name": "delete_file",
+        "type": "function_call"
+      },
+      "tool_origin": {
+        "type": "function"
+      },
+      "type": "tool_call_item"
+    },
+    {
+      "agent": {
+        "name": "File Agent"
+      },
+      "raw_item": {
+        "arguments": "{\"path\":\"/tmp/paris.txt\"}",
+        "call_id": "call_rust_delete_4",
+        "name": "delete_file",
+        "type": "function_call"
+      },
+      "tool_name": "delete_file",
+      "tool_origin": {
+        "type": "function"
+      },
+      "type": "tool_approval_item"
+    }
+  ],
+  "tool_input_guardrail_results": [],
+  "tool_output_guardrail_results": [],
+  "tool_use_tracker": {
+    "File Agent": [
+      "delete_file"
+    ],
+    "Triage Agent": [
+      "get_weather"
+    ]
+  },
+  "trace": {
+    "id": "trace_fedcba9876543210fedcba987654",
+    "object": "trace"
+  }
+}
