@@ -14,7 +14,7 @@ use openai_agents_sdk::run_state::RunState;
 use openai_agents_sdk::stream_events::StreamEvent;
 use openai_agents_sdk::testing::{FakeModel, assistant_message, function_call_with_id};
 use openai_agents_sdk::tool::FunctionTool;
-use openai_agents_sdk::{Agent, Handoff, RunOptions, Runner, Session};
+use openai_agents_sdk::{Agent, Handoff, RunConfig, RunOptions, Runner, Session};
 use serde_json::{Value, json};
 
 fn tool(name: &str, output: &'static str, asks: bool) -> FunctionTool<()> {
@@ -619,24 +619,56 @@ async fn a_nested_history_pause_keeps_the_earlier_turns() {
     fn nest(data: HandoffInputData) -> HandoffInputData {
         nest_handoff_history(data, None)
     }
-    for json in [false, true] {
+    // Nesting through the handoff's filter or through the run config: either way the summary
+    // carries the earlier turns, so the saved continuation is only the paused turn and a resume
+    // does not send the summarized items again. Expected values are Python's.
+    for (through_config, json) in [(false, false), (false, true), (true, false), (true, true)] {
+        let b_model = model(vec![
+            vec![call("danger", "d")],
+            vec![assistant_message("bye")],
+        ]);
         let b = Arc::new(
             Agent::<()>::new("b")
                 .with_tool(tool("danger", "ran", true))
-                .with_model_instance(model(vec![
-                    vec![call("danger", "d")],
-                    vec![assistant_message("bye")],
-                ])),
+                .with_model_instance(b_model.clone()),
         );
+        let handoff = if through_config {
+            Handoff::new(b)
+        } else {
+            Handoff::new(b).with_input_filter(nest)
+        };
         let agent = Agent::<()>::new("a")
             .with_tool(tool("safe", "ok", false))
-            .with_handoff(Handoff::new(b).with_input_filter(nest))
+            .with_handoff(handoff)
             .with_model_instance(model(vec![
                 vec![call("safe", "s")],
                 vec![function_call_with_id("transfer_to_b", "{}", "h")],
             ]));
-        let paused = Runner::run(&agent, "go").await.unwrap();
+        let config = RunConfig::<()> {
+            nest_handoff_history: through_config,
+            ..Default::default()
+        };
+        let paused = Runner::run_with_options(&agent, "go", RunOptions::new(()).run_config(config))
+            .await
+            .unwrap();
+        let label = format!("config={through_config} json={json}");
+        let saved = paused.to_state().to_json().unwrap();
+        assert_eq!(
+            listed(&saved, "generated_items"),
+            ["tool_call:d", "tool_approval:d"],
+            "{label}"
+        );
+        assert_eq!(
+            saved["generated_session_item_indexes"],
+            json!([4, 5]),
+            "{label}"
+        );
         let done = approve_and_resume(&agent, &paused, json).await;
+        assert_eq!(
+            input_kinds(&b_model.last_call().unwrap().input),
+            ["assistant", "function_call:d", "function_call_output:d"],
+            "{label}"
+        );
         let history = [
             "tool_call:s",
             "tool_call_output:s=ok",
@@ -647,9 +679,9 @@ async fn a_nested_history_pause_keeps_the_earlier_turns() {
             "tool_call_output:d=ran",
             "message_output",
         ];
-        assert_eq!(names(&done.new_items), history, "json={json}");
+        assert_eq!(names(&done.new_items), history, "{label}");
         let saved = done.to_state().to_json().unwrap();
-        assert_eq!(listed(&saved, "session_items"), history);
+        assert_eq!(listed(&saved, "session_items"), history, "{label}");
         // The summary replaces the user input; each item is replayed once.
         assert_eq!(
             input_kinds(&done.to_input_list()),
@@ -662,9 +694,159 @@ async fn a_nested_history_pause_keeps_the_earlier_turns() {
                 "function_call:d",
                 "function_call_output:d",
                 "message"
-            ]
+            ],
+            "{label}"
+        );
+        assert_eq!(
+            input_kinds(&done.to_input_list_with(ToInputListMode::Normalized)),
+            [
+                "assistant",
+                "function_call:d",
+                "function_call_output:d",
+                "message"
+            ],
+            "{label}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_message_a_nested_handoff_forwards_is_replayed_once_after_a_pause() {
+    // The message said before the handoff is forwarded into the summary input; it is only
+    // public history after the handoff, and the nested history still owns it. Expected values
+    // are Python's.
+    for json in [false, true] {
+        let b_model = model(vec![
+            vec![call("danger", "d")],
+            vec![assistant_message("bye")],
+        ]);
+        let b = Arc::new(
+            Agent::<()>::new("b")
+                .with_tool(tool("danger", "ran", true))
+                .with_model_instance(b_model.clone()),
+        );
+        let agent = Agent::<()>::new("a")
+            .with_tool(tool("safe", "ok", false))
+            .with_handoff(Handoff::new(b))
+            .with_model_instance(model(vec![
+                vec![call("safe", "s")],
+                vec![
+                    assistant_message("passing"),
+                    function_call_with_id("transfer_to_b", "{}", "h"),
+                ],
+            ]));
+        let config = RunConfig::<()> {
+            nest_handoff_history: true,
+            ..Default::default()
+        };
+        let paused = Runner::run_with_options(&agent, "go", RunOptions::new(()).run_config(config))
+            .await
+            .unwrap();
+        let saved = paused.to_state().to_json().unwrap();
+        assert_eq!(saved["generated_session_item_indexes"], json!([5, 6]));
+        let refs = saved["nested_history_owned_session_item_refs"]
+            .as_array()
+            .unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0]["index"], json!(2));
+        let done = approve_and_resume(&agent, &paused, json).await;
+        assert_eq!(
+            input_kinds(&b_model.last_call().unwrap().input),
+            [
+                "assistant",
+                "message",
+                "assistant",
+                "function_call:d",
+                "function_call_output:d"
+            ],
+            "json={json}"
+        );
+        assert_eq!(
+            input_kinds(&done.to_input_list()),
+            [
+                "assistant",
+                "message",
+                "assistant",
+                "function_call:s",
+                "function_call_output:s",
+                "function_call:h",
+                "function_call_output:h",
+                "function_call:d",
+                "function_call_output:d",
+                "message"
+            ],
+            "json={json}"
+        );
+        let saved = done.to_state().to_json().unwrap();
+        let refs = saved["nested_history_owned_session_item_refs"]
+            .as_array()
+            .unwrap();
+        assert_eq!(refs.len(), 1, "json={json}");
+        assert_eq!(refs[0]["index"], json!(2), "json={json}");
+    }
+}
+
+#[tokio::test]
+async fn a_snapshot_that_recorded_where_the_continuation_starts_still_resumes() {
+    // Earlier Rust snapshots kept every item of a nested run in `generated_items` and recorded
+    // in `model_input_start` where the next agent's continuation starts.
+    let b_model = model(vec![
+        vec![call("danger", "d")],
+        vec![assistant_message("bye")],
+    ]);
+    let b = Arc::new(
+        Agent::<()>::new("b")
+            .with_tool(tool("danger", "ran", true))
+            .with_model_instance(b_model.clone()),
+    );
+    let agent = Agent::<()>::new("a")
+        .with_tool(tool("safe", "ok", false))
+        .with_handoff(Handoff::new(b))
+        .with_model_instance(model(vec![
+            vec![call("safe", "s")],
+            vec![function_call_with_id("transfer_to_b", "{}", "h")],
+        ]));
+    let config = RunConfig::<()> {
+        nest_handoff_history: true,
+        ..Default::default()
+    };
+    let paused = Runner::run_with_options(&agent, "go", RunOptions::new(()).run_config(config))
+        .await
+        .unwrap();
+    let mut wire = paused.to_state().to_json().unwrap();
+    wire["generated_items"] = wire["session_items"].clone();
+    wire["generated_session_item_indexes"] = json!([0, 1, 2, 3, 4, 5]);
+    wire["rust"]["model_input_start"] = json!(4);
+    wire["rust"]["turn_start_index"] = json!(4);
+    let mut state = RunState::from_json(wire).unwrap();
+    let item = state.get_interruptions()[0].clone();
+    state.approve(&item, false);
+    let done = Runner::run(&agent, state).await.unwrap();
+    assert_eq!(
+        input_kinds(&b_model.last_call().unwrap().input),
+        ["assistant", "function_call:d", "function_call_output:d"]
+    );
+    assert_eq!(
+        names(&done.new_items),
+        [
+            "tool_call:s",
+            "tool_call_output:s=ok",
+            "handoff_call:h",
+            "handoff_output:h={\"assistant\": \"b\"}",
+            "tool_call:d",
+            "tool_approval:d",
+            "tool_call_output:d=ran",
+            "message_output",
+        ]
+    );
+    // Saved again, the snapshot holds only the continuation, as Python's does.
+    let saved = done.to_state().to_json().unwrap();
+    assert_eq!(saved["rust"]["model_input_start"], json!(0));
+    assert_eq!(
+        listed(&saved, "generated_items"),
+        ["tool_call:d", "tool_call_output:d=ran", "message_output"]
+    );
+    assert_eq!(saved["generated_session_item_indexes"], json!([4, 6, 7]));
 }
 
 #[tokio::test]

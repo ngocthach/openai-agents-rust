@@ -288,6 +288,40 @@ async def resume_mcp_policy() -> None:
     print("ok  rust_mcp_policy_interrupted.json -> approved per call, tool ran once")
 
 
+async def resume_nested_handoff(name: str, forwarded: bool) -> None:
+    """After a nested handoff the next agent continues from the summary, not the earlier items."""
+    model = ScriptedModel(
+        [ModelStep(output=[assistant_message("Deleted.", item_id="msg_rust_nested_done")])]
+    )
+    files = Agent(name="File Agent", tools=[delete_file], model=model)
+    triage = Agent(
+        name="Triage Agent", tools=[get_weather], handoffs=[handoff(files)], model=model
+    )
+    state = await RunState.from_json(triage, load(name))
+    state.approve(state.get_interruptions()[0])
+
+    executed.clear()
+    weather_calls.clear()
+    result = await Runner.run(triage, state)
+    model.assert_complete()
+    check(executed == ["/tmp/paris.txt"], f"parked tool did not run: {executed!r}")
+    check(weather_calls == [], f"the earlier turn ran again: {weather_calls!r}")
+    sent = [item.get("type") or item.get("role") for item in model.calls[0].input]
+    summary = ["assistant", "message", "assistant"] if forwarded else ["assistant"]
+    check(
+        sent == [*summary, "function_call", "function_call_output"],
+        f"the resumed model input repeats summarized items: {sent!r}",
+    )
+    replay = [item.get("type") or item.get("role") for item in result.to_input_list()]
+    check(
+        replay
+        == [*summary, *["function_call", "function_call_output"] * 3, "message"],
+        f"unexpected replay {replay!r}",
+    )
+    check(result.final_output == "Deleted.", f"unexpected {result.final_output!r}")
+    print(f"ok  {name} -> resumed from the nested summary")
+
+
 async def main() -> None:
     await resume_interrupted_approval()
     await resume_mixed_batch()
@@ -296,6 +330,8 @@ async def main() -> None:
     await load_completed()
     await load_handoff()
     await resume_mcp_policy()
+    await resume_nested_handoff("rust_nested_filter_handoff_interrupted.json", forwarded=False)
+    await resume_nested_handoff("rust_nested_forwarded_handoff_interrupted.json", forwarded=True)
     print("all Rust-written snapshots resumed by the Python SDK")
 
 

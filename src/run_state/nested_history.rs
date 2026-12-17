@@ -119,8 +119,9 @@ fn input_form(item: &crate::items::RunItem) -> Option<Value> {
 }
 
 /// `nested_history_owned_session_item_refs` for the wire: one `{index, digest, input_index}`
-/// per owned generated item whose copy is found in the original input.
+/// per owned session item whose copy is found in the original input.
 pub(super) fn ownership_to_wire(state: &RunState) -> Value {
+    let session = state.session_items();
     let input_digests: Vec<String> = state
         .original_input
         .iter()
@@ -129,7 +130,7 @@ pub(super) fn ownership_to_wire(state: &RunState) -> Value {
     let mut used = vec![false; input_digests.len()];
     let mut refs = Vec::new();
     for &index in &state.nested_history_owned_items {
-        let Some(item) = state.generated_items.get(index) else {
+        let Some(item) = session.get(index) else {
             continue;
         };
         let Some(input) = input_form(item) else {
@@ -142,9 +143,6 @@ pub(super) fn ownership_to_wire(state: &RunState) -> Value {
             continue;
         };
         used[input_index] = true;
-        let Some(index) = state.session_index(index) else {
-            continue;
-        };
         refs.push(json!({"index": index, "digest": digest, "input_index": input_index}));
     }
     Value::Array(refs)
@@ -214,7 +212,7 @@ fn warn_invalid_indexes() {
 }
 
 /// Read and validate `nested_history_owned_session_item_refs`, returning the owned indexes into
-/// the restored generated items. Port of the ownership pass of `_deserialize_run_state`: every
+/// the restored session items. Port of the ownership pass of `_deserialize_run_state`: every
 /// malformed or mismatched reference is an error, never a silent skip, because a wrong
 /// reference would drop a real item from the replayed history.
 pub(super) fn ownership_from_wire(
@@ -235,17 +233,13 @@ pub(super) fn ownership_from_wire(
         .get("session_items")
         .and_then(Value::as_array)
         .map(Vec::len);
-    // Which restored generated item stands for each session index.
-    let generated_for_session = |session_index: usize| -> Option<usize> {
-        match wire
-            .get("generated_session_item_indexes")
-            .and_then(Value::as_array)
-        {
-            Some(mapping) if mapping.len() == state.generated_items.len() => mapping
-                .iter()
-                .position(|v| index_value(Some(v)) == Some(session_index)),
-            _ => (session_index < state.generated_items.len()).then_some(session_index),
-        }
+    let session = state.session_items();
+    // A generated item the reader drops is no longer in the history.
+    let dropped = |session_index: usize| {
+        (0..state.generated_items.len()).any(|index| {
+            state.session_index(index) == Some(session_index)
+                && !keep.get(index).copied().unwrap_or(true)
+        })
     };
     let mut owned = Vec::new();
     for entry in refs {
@@ -293,9 +287,9 @@ pub(super) fn ownership_from_wire(
                         }
                     })
             });
-        let Some(generated_index) = generated_for_session(session_index)
-            .filter(|_| session_item_readable)
-            .filter(|i| keep.get(*i).copied().unwrap_or(true))
+        let Some(item) = session
+            .get(session_index)
+            .filter(|_| session_item_readable && !dropped(session_index))
         else {
             log::warn!(
                 target: crate::logger::LOG_TARGET,
@@ -308,7 +302,6 @@ pub(super) fn ownership_from_wire(
                 "Run state nested history ownership references a missing input item",
             ));
         };
-        let item = &state.generated_items[generated_index];
         // The restored item re-serializes through typed structs, so its digest can differ from
         // the one Python computed from the live item; the serialized payload is what Python
         // hashed, so either one vouches for the reference.
@@ -339,7 +332,7 @@ pub(super) fn ownership_from_wire(
                 "Run state nested history ownership input digest does not match",
             ));
         }
-        owned.push(generated_index);
+        owned.push(session_index);
     }
     Ok(owned)
 }

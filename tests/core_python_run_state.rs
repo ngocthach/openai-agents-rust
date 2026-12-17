@@ -516,6 +516,93 @@ async fn python_state_after_a_filtered_handoff_resumes_with_the_earlier_turns() 
     );
 }
 
+#[tokio::test]
+async fn python_state_after_a_nested_handoff_resumes_from_the_summary() {
+    // The next agent continues from the summary and its own turn, so a resume sends neither
+    // the weather call nor the handoff again; a message the nested history forwarded is not
+    // replayed twice. Expected values are what Python reports.
+    let summary = |forwarded: bool| -> Vec<&'static str> {
+        if forwarded {
+            vec!["assistant", "message", "assistant"]
+        } else {
+            vec!["assistant"]
+        }
+    };
+    for (name, forwarded) in [
+        ("nested_filter_handoff_interrupted.json", false),
+        ("nested_config_handoff_interrupted.json", false),
+        ("nested_forwarded_handoff_interrupted.json", true),
+    ] {
+        let mut state = load(name);
+        let deleted = Arc::new(AtomicUsize::new(0));
+        let model = fake();
+        model.add_turn(vec![assistant_message("done")]);
+        let files = Arc::new(
+            Agent::<()>::new("File Agent")
+                .with_tool(counting_tool("delete_file", deleted.clone(), "deleted"))
+                .with_model_instance(model.clone()),
+        );
+        let triage = Agent::<()>::new("Triage Agent")
+            .with_tool(counting_tool("get_weather", Arc::default(), "sunny"))
+            .with_handoff(handoff(files))
+            .with_model_instance(model.clone());
+        let item = state.get_interruptions()[0].clone();
+        state.approve(&item, false);
+        let result = Runner::run(&triage, state).await.unwrap();
+        assert_eq!(deleted.load(Ordering::SeqCst), 1, "{name}");
+        let brief = |items: &[openai_agents_sdk::InputItem]| -> Vec<String> {
+            items
+                .iter()
+                .map(|i| {
+                    let kind = i.0.get("type").or(i.0.get("role"));
+                    let kind = kind.and_then(Value::as_str).unwrap_or("?");
+                    match i.0.get("call_id").and_then(Value::as_str) {
+                        Some(id) => format!("{kind}:{id}"),
+                        None => kind.to_string(),
+                    }
+                })
+                .collect()
+        };
+        let with = |tail: &[&str]| -> Vec<String> {
+            summary(forwarded)
+                .into_iter()
+                .chain(tail.iter().copied())
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(
+            brief(&model.last_call().unwrap().input),
+            with(&[
+                "function_call:call_delete_1",
+                "function_call_output:call_delete_1"
+            ]),
+            "{name}"
+        );
+        assert_eq!(
+            brief(&result.to_input_list()),
+            with(&[
+                "function_call:call_weather_1",
+                "function_call_output:call_weather_1",
+                "function_call:call_handoff_1",
+                "function_call_output:call_handoff_1",
+                "function_call:call_delete_1",
+                "function_call_output:call_delete_1",
+                "message"
+            ]),
+            "{name}"
+        );
+        assert_eq!(
+            brief(&result.to_input_list_with(ToInputListMode::Normalized)),
+            with(&[
+                "function_call:call_delete_1",
+                "function_call_output:call_delete_1",
+                "message"
+            ]),
+            "{name}"
+        );
+    }
+}
+
 /// Approve the pending call of `wire` and resume it against a graph whose starting agent is
 /// `start` and which has a `File Agent`, reporting the result and how often `delete_file` ran.
 async fn approve_and_resume(wire: Value, start: &str) -> (Value, Vec<Value>, Vec<Value>, usize) {
@@ -590,6 +677,9 @@ async fn python_state_without_a_usable_session_map_resumes_the_same_history() {
     for (name, start) in [
         ("interrupted_approval.json", "File Agent"),
         ("filtered_handoff_interrupted.json", "Triage Agent"),
+        ("nested_filter_handoff_interrupted.json", "Triage Agent"),
+        ("nested_config_handoff_interrupted.json", "Triage Agent"),
+        ("nested_forwarded_handoff_interrupted.json", "Triage Agent"),
     ] {
         let original = fixture(name);
         let expected = approve_and_resume(original.clone(), start).await;
@@ -889,6 +979,75 @@ async fn write_rust_states_for_the_python_consumer() {
     .unwrap();
     assert_eq!(result.interruptions.len(), 1);
     write("rust_second_turn_interrupted.json", &result.to_state());
+
+    // 6. A nested handoff (through the handoff's filter, then through the run config with a
+    // message the nested history forwards), paused by the next agent.
+    fn nest(
+        data: openai_agents_sdk::handoffs::HandoffInputData,
+    ) -> openai_agents_sdk::handoffs::HandoffInputData {
+        openai_agents_sdk::extensions::handoff_filters::nest_handoff_history(data, None)
+    }
+    for (name, through_config) in [
+        ("rust_nested_filter_handoff_interrupted.json", false),
+        ("rust_nested_forwarded_handoff_interrupted.json", true),
+    ] {
+        let model = fake();
+        model.add_turn(vec![openai_agents_sdk::testing::function_call_with_id(
+            "get_weather",
+            r#"{"city":"Paris"}"#,
+            "call_rust_weather_3",
+        )]);
+        let mut handing_off = vec![openai_agents_sdk::testing::function_call_with_id(
+            "transfer_to_file_agent",
+            "{}",
+            "call_rust_handoff_2",
+        )];
+        if through_config {
+            handing_off.insert(
+                0,
+                assistant_message_with_id("Passing you to files.", "msg_rust_nested_1"),
+            );
+        }
+        model.add_turn(handing_off);
+        model.add_turn(vec![openai_agents_sdk::testing::function_call_with_id(
+            "delete_file",
+            r#"{"path":"/tmp/paris.txt"}"#,
+            "call_rust_delete_4",
+        )]);
+        let files = Arc::new(
+            Agent::<()>::new("File Agent")
+                .with_tool(counting_tool(
+                    "delete_file",
+                    Arc::new(AtomicUsize::new(0)),
+                    "deleted",
+                ))
+                .with_model_instance(model.clone()),
+        );
+        let to_files = if through_config {
+            handoff(files)
+        } else {
+            handoff(files).with_input_filter(nest)
+        };
+        let triage = Agent::<()>::new("Triage Agent")
+            .with_tool(counting_tool(
+                "get_weather",
+                Arc::new(AtomicUsize::new(0)),
+                "sunny",
+            ))
+            .with_handoff(to_files)
+            .with_model_instance(model.clone());
+        let mut run_config = config();
+        run_config.nest_handoff_history = through_config;
+        let result = Runner::run_with_options(
+            &triage,
+            "Weather in Paris, then delete the file",
+            RunOptions::new(()).run_config(run_config),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.interruptions.len(), 1);
+        write(name, &result.to_state());
+    }
 }
 
 /// `interrupted_approval.json` with the parked call already approved in the serialized

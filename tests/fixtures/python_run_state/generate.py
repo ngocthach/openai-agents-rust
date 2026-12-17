@@ -35,6 +35,7 @@ from agents import (
     function_tool,
     handoff,
     input_guardrail,
+    nest_handoff_history,
     output_guardrail,
 )
 from agents.mcp import MCPServer
@@ -391,8 +392,21 @@ def redact_earlier_outputs(data: Any) -> Any:
     return data.clone(pre_handoff_items=tuple(pre))
 
 
-async def filtered_handoff_interrupted_run() -> dict[str, Any]:
-    """A run whose handoff input filter rewrote earlier items, paused by the next agent."""
+async def paused_after_handoff(
+    response_prefix: str,
+    handoff_to: Any,
+    config: RunConfig | None = None,
+    said_before_handoff: str | None = None,
+) -> dict[str, Any]:
+    """A weather call, a handoff built by `handoff_to`, then a delete the next agent pauses on.
+
+    `said_before_handoff` is an assistant message the handoff response starts with.
+    """
+    said = (
+        [assistant_message(said_before_handoff, item_id=f"msg_{response_prefix}")]
+        if said_before_handoff
+        else []
+    )
     model = ScriptedModel(
         [
             ModelStep(
@@ -402,16 +416,17 @@ async def filtered_handoff_interrupted_run() -> dict[str, Any]:
                     )
                 ],
                 usage=usage(),
-                response_id="resp_filtered_1",
+                response_id=f"{response_prefix}_1",
             ),
             ModelStep(
                 output=[
+                    *said,
                     function_call(
                         "transfer_to_file_agent", {}, call_id="call_handoff_1", item_id="fc_h1"
-                    )
+                    ),
                 ],
                 usage=usage(),
-                response_id="resp_filtered_2",
+                response_id=f"{response_prefix}_2",
             ),
             ModelStep(
                 output=[
@@ -423,7 +438,7 @@ async def filtered_handoff_interrupted_run() -> dict[str, Any]:
                     )
                 ],
                 usage=usage(),
-                response_id="resp_filtered_3",
+                response_id=f"{response_prefix}_3",
             ),
         ]
     )
@@ -431,13 +446,47 @@ async def filtered_handoff_interrupted_run() -> dict[str, Any]:
     triage = Agent(
         name="Triage Agent",
         tools=[get_weather],
-        handoffs=[handoff(files, input_filter=redact_earlier_outputs)],
+        handoffs=[handoff_to(files)],
         model=model,
     )
-    result = await Runner.run(triage, "Weather, then delete", run_config=run_config())
+    result = await Runner.run(
+        triage, "Weather, then delete", run_config=config or run_config()
+    )
     assert result.interruptions, "expected an approval interruption"
     model.assert_complete()
     return result.to_state().to_json()
+
+
+async def filtered_handoff_interrupted_run() -> dict[str, Any]:
+    """A run whose handoff input filter rewrote earlier items, paused by the next agent."""
+    return await paused_after_handoff(
+        "resp_filtered",
+        lambda files: handoff(files, input_filter=redact_earlier_outputs),
+    )
+
+
+async def nested_filter_handoff_interrupted_run() -> dict[str, Any]:
+    """A run whose handoff filter nested the history, paused by the next agent."""
+    return await paused_after_handoff(
+        "resp_nested_filter",
+        lambda files: handoff(files, input_filter=nest_handoff_history),
+    )
+
+
+async def nested_config_handoff_interrupted_run() -> dict[str, Any]:
+    """A run that nests handoff history through its config, paused by the next agent."""
+    config = run_config()
+    config.nest_handoff_history = True
+    return await paused_after_handoff("resp_nested_config", handoff, config)
+
+
+async def nested_forwarded_handoff_interrupted_run() -> dict[str, Any]:
+    """A nested handoff that forwards the message said before it, paused by the next agent."""
+    config = run_config()
+    config.nest_handoff_history = True
+    return await paused_after_handoff(
+        "resp_nested_forwarded", handoff, config, said_before_handoff="Passing you to files."
+    )
 
 
 FIXTURES = {
@@ -449,6 +498,9 @@ FIXTURES = {
     "mixed_batch_interrupted.json": mixed_batch_run,
     "mcp_policy_interrupted.json": mcp_policy_interrupted_run,
     "filtered_handoff_interrupted.json": filtered_handoff_interrupted_run,
+    "nested_filter_handoff_interrupted.json": nested_filter_handoff_interrupted_run,
+    "nested_config_handoff_interrupted.json": nested_config_handoff_interrupted_run,
+    "nested_forwarded_handoff_interrupted.json": nested_forwarded_handoff_interrupted_run,
 }
 
 

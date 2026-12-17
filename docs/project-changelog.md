@@ -54,6 +54,11 @@ Public API:
   "The latest supported version is 1.27." as Python's does.
 - `RunState.session_only_items` and `RunState.hidden_generated_items`: new fields (struct literals
   need `..Default::default()`); `RunState::session_items()`: new.
+- `RunState.nested_history_owned_items` now indexes `session_items()` (it indexed
+  `generated_items`), as Python's ownership references do. After a nested handoff or a filter that
+  sets `input_items`, `RunState.generated_items` holds only what the next agent continues from, as
+  Python's does; the earlier items are in `session_items()`. `RunState.model_input_start` is always
+  `0` in new snapshots and is read only to resume older Rust snapshots.
 
 Behaviour:
 - Once an approval is decided, its item stays in its original place in `RunResult::new_items`, the
@@ -71,16 +76,16 @@ Behaviour:
   item to the next equal session item. Earlier items a filter reorders keep their original order
   in that history, as in Python. Code that counts `new_items` after a filtered handoff sees
   the earlier turns' items again.
-  Remaining difference, unchanged by this release: when a filter sets `input_items` (as
-  `nest_handoff_history` used as an `input_filter` does), Rust keeps the handoff call and output
-  among the saved `generated_items`, so the index map and the normalized input list differ from
-  Python's, and a run paused after that handoff sends both items to the next agent's model again
-  when it resumes (Python sends only the summary and the new turn). With
-  `RunConfig::nest_handoff_history` a Rust resume sends what Python sends, but the saved state
-  marks the summarized items with a Rust-only `model_input_start`, so Python resuming a Rust state
-  sends them again. A filter that reorders earlier items is saved with a `null` entry where
+  Remaining difference: a filter that reorders earlier items is saved with a `null` entry where
   Python records the reordered link. `session_items`, `new_items` and the default input list are
   the same as Python's.
+- A run paused after a nested handoff (`RunConfig::nest_handoff_history`, or
+  `nest_handoff_history` used as an `input_filter`) resumes from the summary and the new turn, as
+  in Python: the saved `generated_items` are only that continuation, so neither a Rust nor a Python
+  resume sends the summarized items, the handoff call or its output to the model again (they were
+  sent again when the filter form resumed, and when Python resumed a Rust state). The index map and
+  the normalized input list match Python's, and a message the nested history forwarded is still
+  replayed once after the resume, also when Python resumes the state.
 - The handoff transfer message is `json.dumps`'s text, `{"assistant": "<name>"}` with a space and
   non-ASCII escaped, as Python sends it (it was compact JSON), also in realtime.
 - Approvals of native and custom tool calls are saved as the model's own call, without the `name`

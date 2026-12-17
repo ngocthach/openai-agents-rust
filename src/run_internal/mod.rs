@@ -293,11 +293,13 @@ struct RunLoop<C: Send + Sync + 'static> {
     /// Whether a handoff filter or nested history made model history differ from the public
     /// history, so `to_input_list(Normalized)` should replay the model view.
     model_history_diverged: bool,
-    /// Indexes into `generated_items` of items a nested handoff forwarded verbatim into the
-    /// rewritten input.
+    /// The items a nested handoff forwarded verbatim into the rewritten input.
     nested_history_owned_items: Vec<crate::result::NestedOwnedRef>,
-    /// Where model history starts in `generated_items` after a nested handoff.
-    nested_model_start: Option<usize>,
+    /// After a handoff rewrote what the next agent continues from, the continuation is these
+    /// items followed by `generated_items` from the index given on. A snapshot saves that
+    /// continuation as its generated items, as Python does; `None` when it is the generated
+    /// items themselves.
+    continuation_head: Option<(Vec<RunItem>, usize)>,
     /// The input of the latest model call as the model saw it (after `call_model_input_filter`)
     /// and the items it answered with. Compaction only replaces history this exchange covers.
     /// Port of `_session_compaction_model_exchange`.
@@ -1208,7 +1210,7 @@ pub(crate) async fn run_loop<C: Send + Sync + 'static>(
         agent_tool_invocation,
         model_history_diverged: false,
         nested_history_owned_items: Vec::new(),
-        nested_model_start: None,
+        continuation_head: None,
         compaction_exchange: None,
         restored_model_exchange: None,
         pending_write: None,
@@ -2023,6 +2025,8 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             placed
         };
         let was_hidden = state.hidden_generated_items.clone();
+        let owned_positions: BTreeSet<usize> =
+            state.nested_history_owned_items.iter().copied().collect();
         let keep: Vec<bool> = state
             .generated_items
             .iter()
@@ -2038,12 +2042,16 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
         self.next_occurrence = self
             .generated_items
             .iter()
+            .chain(placed.iter().map(|(_, item)| item))
             .filter_map(|item| item.occurrence.0)
             .fold(self.next_occurrence, u64::max);
-        // Session-only items follow the last public item the run continues from.
+        // Session-only items follow the last public item the run continues from. An owned item
+        // is found by its position in the public history, which may be a session-only item.
         let mut kept = 0usize;
         let mut after: Option<u64> = None;
-        for (source, item) in placed {
+        let mut position = 0usize;
+        let mut owned = Vec::new();
+        for (source, mut item) in placed {
             let approval = matches!(item.kind, RunItemKind::ToolApproval { .. });
             match source {
                 Some(index) if !approval => {
@@ -2053,20 +2061,39 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                         self.hidden.insert(key);
                     } else {
                         after = Some(key);
+                        if owned_positions.contains(&position) {
+                            owned.push((key, item.to_input_item().0));
+                        }
+                        position += 1;
                     }
                 }
                 Some(index) if was_hidden.contains(&index) => {}
-                _ => self.session_only.push((after, item)),
+                _ => {
+                    if owned_positions.contains(&position) {
+                        let key = match item.occurrence.0 {
+                            Some(key) => key,
+                            None => {
+                                self.next_occurrence += 1;
+                                item.occurrence.0 = Some(self.next_occurrence);
+                                self.next_occurrence
+                            }
+                        };
+                        owned.push((key, item.to_input_item().0));
+                    }
+                    position += 1;
+                    self.session_only.push((after, item));
+                }
             }
         }
-        // After a nested handoff the earlier items are summarized in the input.
+        // A snapshot an earlier version wrote after a nested handoff kept the summarized items
+        // and recorded where the continuation starts.
         let model_start = state.model_input_start.min(self.generated_items.len());
         if state.nested_history_lineage_unknown {
             self.unclaimable_prefix = self.generated_items.len();
         }
         self.model_items = self.generated_items[model_start..].to_vec();
         if model_start > 0 {
-            self.nested_model_start = Some(model_start);
+            self.continuation_head = Some((Vec::new(), model_start));
             self.model_history_diverged = true;
         }
         self.model_responses = state.model_responses.clone();
@@ -2155,19 +2182,10 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
         {
             self.ctx = self.ctx.with_tool_input(tool_input.clone());
         }
-        self.nested_history_owned_items.clear();
-        for index in state
-            .nested_history_owned_items
-            .iter()
-            .copied()
-            .filter(|index| *index < self.generated_items.len())
-            .collect::<Vec<_>>()
-        {
-            let key = self.occurrence_of(index);
-            let input = self.generated_items[index].to_input_item().0;
-            self.nested_history_owned_items
-                .push(crate::result::NestedOwnedRef { key, input });
-        }
+        self.nested_history_owned_items = owned
+            .into_iter()
+            .map(|(key, input)| crate::result::NestedOwnedRef { key, input })
+            .collect();
         if self.reasoning_item_id_policy == ReasoningItemIdPolicy::Preserve
             && let Some(policy) = state.reasoning_item_id_policy
         {
@@ -2253,20 +2271,6 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
         self.next_occurrence += 1;
         item.occurrence.0 = Some(self.next_occurrence);
         self.next_occurrence
-    }
-
-    /// Indexes into `generated_items` of the items the nested history owns, for a snapshot.
-    fn owned_indices(&self) -> Vec<usize> {
-        self.generated_items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| {
-                item.occurrence
-                    .0
-                    .is_some_and(|key| self.nested_history_owned_items.iter().any(|o| o.key == key))
-            })
-            .map(|(index, _)| index)
-            .collect()
     }
 
     /// Claim the generated item each forwarded input value came from, searching newest first
@@ -3407,14 +3411,14 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             trace_state: self.trace_state.clone(),
             context: None,
             turn_start_index: self.turn_start,
-            model_input_start: self.nested_model_start.unwrap_or(0),
+            model_input_start: 0,
             tool_use_tracker: self.tools_used.snapshot(&self.starting_agent),
             generated_prompt_cache_key: self.prompt_cache_key.generated_key(),
             // Only a non-default policy is recorded: `Preserve` is indistinguishable from an
             // unset config policy, which Python writes as null.
             sandbox: self.restored_sandbox.clone(),
             tool_input: self.ctx.tool_input().cloned(),
-            nested_history_owned_items: self.owned_indices(),
+            nested_history_owned_items: Vec::new(),
             reasoning_item_id_policy: (self.reasoning_item_id_policy
                 == ReasoningItemIdPolicy::Omit)
                 .then_some(ReasoningItemIdPolicy::Omit),
@@ -3486,10 +3490,30 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                     p
                 }),
         };
-        state.place_items(
+        let moved = state.place_items(
             self.place_session_items(&self.generated_items),
             &self.hidden,
         );
+        if let Some((head, tail_start)) = &self.continuation_head {
+            // The tail starts right after the last item placed from before it.
+            let tail_start = moved
+                .range(..*tail_start)
+                .next_back()
+                .map_or(0, |(_, index)| index + 1);
+            state.rebase_on_continuation(head.clone(), tail_start);
+        }
+        let owned: HashSet<u64> = self
+            .nested_history_owned_items
+            .iter()
+            .map(|o| o.key)
+            .collect();
+        state.nested_history_owned_items = state
+            .session_items()
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.occurrence.0.is_some_and(|key| owned.contains(&key)))
+            .map(|(index, _)| index)
+            .collect();
         let new_items = self.public_items(&self.generated_items);
         // The canonical continuation is replayed whenever it differs from the public history,
         // as Python's `generated_items != session_items`.
@@ -7265,6 +7289,7 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             let filtered_pre_count = filtered.pre_handoff_items.len();
             let mut generated = filtered.pre_handoff_items.clone();
             generated.extend(filtered.new_items.clone());
+            let model_only = filtered.input_items.is_some();
             let mut model_items = filtered.pre_handoff_items;
             model_items.extend(filtered.input_items.unwrap_or(filtered.new_items));
             // The saved prefix is whatever the filter kept of what was already written; the
@@ -7280,9 +7305,12 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                 pre_handoff_count,
                 filtered_pre_count,
             );
+            // Input items the filter chose are what the next agent continues from, while the
+            // new items stay public, as Python's `session_step_items`.
+            self.continuation_head =
+                model_only.then(|| (model_items.clone(), self.generated_items.len()));
             self.model_items = model_items;
             self.model_history_diverged = true;
-            self.nested_model_start = None;
             // Ownership from earlier nested handoffs stays: each ref is revalidated against the
             // replayed input.
         } else if handoff
@@ -7335,7 +7363,7 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                 self.prepared_input = None;
                 self.original_input_is_text = false;
                 self.model_items.clear();
-                self.nested_model_start = Some(self.generated_items.len());
+                self.continuation_head = Some((Vec::new(), self.generated_items.len()));
                 self.model_history_diverged = true;
                 self.server_sent_items = 0;
             }
