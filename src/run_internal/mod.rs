@@ -393,6 +393,9 @@ struct RunLoop<C: Send + Sync + 'static> {
     resumed_pre_count: Option<usize>,
     /// Source of [`RunItem`] lineage keys.
     next_occurrence: u64,
+    /// Approval items of earlier pauses, each with the occurrence key of the generated item it
+    /// follows. Results show them in place; the run itself continues without them.
+    earlier_approvals: Vec<(Option<u64>, RunItem)>,
     /// Generated items before this index came from a snapshot that recorded no nested-history
     /// ownership; a nested handoff never claims them as forwarded.
     unclaimable_prefix: usize,
@@ -1235,6 +1238,7 @@ pub(crate) async fn run_loop<C: Send + Sync + 'static>(
         resumed_from_failure: false,
         resumed_pre_count: None,
         next_occurrence: 0,
+        earlier_approvals: Vec::new(),
         unclaimable_prefix: 0,
         settle_notified: None,
         last_store: None,
@@ -1999,12 +2003,18 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
         // got an output. Port of `normalize_resumed_input`.
         self.model_prefix =
             items::drop_orphan_function_calls_keeping_async(state.original_input.clone());
-        self.generated_items = state
+        // The public history with its approvals, in order; the run continues without them.
+        let session_items = state.session_items();
+        let keep: Vec<bool> = state
             .generated_items
             .iter()
-            .filter(|i| !matches!(i.kind, RunItemKind::ToolApproval { .. }))
-            .cloned()
+            .map(|i| !matches!(i.kind, RunItemKind::ToolApproval { .. }))
             .collect();
+        // The sent count is over the model's items, which never include an approval.
+        let server_sent_items = state.server_sent_items;
+        state.remove_generated_items(&keep);
+        state.server_sent_items = server_sent_items;
+        self.generated_items = state.generated_items.clone();
         // Items of an in-memory state keep their occurrence keys: new keys continue after them,
         // so a new item never shares a key with a resumed one.
         self.next_occurrence = self
@@ -2012,6 +2022,17 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             .iter()
             .filter_map(|item| item.occurrence.0)
             .fold(self.next_occurrence, u64::max);
+        let mut preceding = 0usize;
+        for item in session_items {
+            if matches!(item.kind, RunItemKind::ToolApproval { .. }) {
+                let key = preceding
+                    .checked_sub(1)
+                    .map(|index| self.occurrence_of(index));
+                self.earlier_approvals.push((key, item));
+            } else {
+                preceding += 1;
+            }
+        }
         // After a nested handoff the earlier items are summarized in the input.
         let model_start = state.model_input_start.min(self.generated_items.len());
         if state.nested_history_lineage_unknown {
@@ -2247,6 +2268,50 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
         }
     }
 
+    /// `items` with the approvals of earlier pauses back in their places, each item with its
+    /// index in `items` (`None` for such an approval). An approval raised again for a call that
+    /// is still undecided keeps its first place; one whose preceding item is gone is left out.
+    fn place_approvals(&self, items: &[RunItem]) -> Vec<(Option<usize>, RunItem)> {
+        fn approval_call(item: &RunItem) -> Option<&str> {
+            match &item.kind {
+                RunItemKind::ToolApproval { raw_item, .. } => Some(&raw_item.call_id),
+                _ => None,
+            }
+        }
+        let mut again: HashSet<&str> = HashSet::new();
+        let mut placed = Vec::with_capacity(items.len() + self.earlier_approvals.len());
+        // A filter may repeat an item, so each place is filled once.
+        let mut filled: HashSet<Option<u64>> = HashSet::new();
+        let mut earlier_after = |key: Option<u64>, placed: &mut Vec<(Option<usize>, RunItem)>| {
+            if !filled.insert(key) {
+                return;
+            }
+            for (_, item) in self.earlier_approvals.iter().filter(|(k, _)| *k == key) {
+                again.extend(approval_call(item));
+                placed.push((None, item.clone()));
+            }
+        };
+        earlier_after(None, &mut placed);
+        for (index, item) in items.iter().enumerate() {
+            placed.push((Some(index), item.clone()));
+            if let key @ Some(_) = item.occurrence.0 {
+                earlier_after(key, &mut placed);
+            }
+        }
+        placed.retain(|(source, item)| {
+            source.is_none() || !approval_call(item).is_some_and(|id| again.contains(id))
+        });
+        placed
+    }
+
+    /// `items` as results report them, with the approvals of earlier pauses in their places.
+    fn public_items(&self, items: &[RunItem]) -> Vec<RunItem> {
+        self.place_approvals(items)
+            .into_iter()
+            .map(|(_, item)| item)
+            .collect()
+    }
+
     fn push_item(&mut self, item: RunItem, event: Option<RunItemStreamEventName>) {
         let output = match &item.kind {
             RunItemKind::ToolCallOutput { raw_item, .. } => Some(raw_item),
@@ -2288,7 +2353,7 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
         }
         RunErrorDetails {
             input: self.result_input(),
-            new_items,
+            new_items: self.public_items(&new_items),
             raw_responses: self.model_responses.clone(),
             last_agent: self.current_agent.name.clone(),
             usage: self.ctx.usage(),
@@ -2802,7 +2867,7 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             context: self.ctx.clone(),
             run_data: RunErrorData {
                 input: self.result_input(),
-                new_items: self.generated_items.clone(),
+                new_items: self.public_items(&self.generated_items),
                 history: {
                     let mut h = self.result_input();
                     h.extend(items_to_input(&self.generated_items));
@@ -3257,7 +3322,7 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
         final_output: Option<Value>,
         interruptions: Vec<ToolApprovalItem>,
     ) -> RunResult<C> {
-        let state = RunState {
+        let mut state = RunState {
             schema_version: CURRENT_SCHEMA_VERSION.to_string(),
             current_turn: self.current_turn,
             max_turns: self.max_turns,
@@ -3268,6 +3333,7 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             },
             original_input: self.original_input.clone(),
             generated_items: self.generated_items.clone(),
+            resolved_approval_items: Vec::new(),
             model_responses: self.model_responses.clone(),
             usage: self.ctx.usage(),
             approvals: self.ctx.export_approvals(),
@@ -3376,9 +3442,10 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
                     p
                 }),
         };
+        state.place_items(self.place_approvals(&self.generated_items));
         RunResult {
             input: self.result_input(),
-            new_items: self.generated_items.clone(),
+            new_items: self.public_items(&self.generated_items),
             raw_responses: self.model_responses.clone(),
             final_output,
             last_agent: self.current_agent.clone(),
@@ -6937,7 +7004,7 @@ impl<C: Send + Sync + 'static> RunLoop<C> {
             context: self.ctx.clone(),
             run_data: RunErrorData {
                 input: self.result_input(),
-                new_items: self.generated_items.clone(),
+                new_items: self.public_items(&self.generated_items),
                 history: {
                     let mut h = self.result_input();
                     h.extend(items_to_input(&self.generated_items));

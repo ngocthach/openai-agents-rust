@@ -719,7 +719,13 @@ fn restored_call_raw_items(state: &RunState) -> Vec<(Value, Option<&'static str>
         for item in items {
             let role = matches!(item.kind, crate::items::RunItemKind::HandoffCall { .. })
                 .then_some(crate::run_internal::tool_invocation::HANDOFF_ROLE);
-            raws.push((item.to_input_item().0, role));
+            let raw = match &item.kind {
+                crate::items::RunItemKind::ToolApproval { raw_item, .. } => {
+                    crate::run_context::approval_call_value(raw_item)
+                }
+                _ => item.to_input_item().0,
+            };
+            raws.push((raw, role));
         }
     };
     push_items(&state.generated_items);
@@ -1799,7 +1805,7 @@ fn log_skipped_item(redacted: &str, item_type: &str) {
 fn interruption_to_wire(item: &ToolApprovalItem) -> Value {
     let mut value = json!({
         "type": "tool_approval_item",
-        "raw_item": item.raw_item.to_value(),
+        "raw_item": crate::run_context::approval_call_value(&item.raw_item),
         "agent": agent_ref(&item.agent),
         "tool_name": item.tool_name,
     });
@@ -1844,6 +1850,27 @@ fn interruption_from_wire(value: &Value) -> Result<ToolApprovalItem> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| raw_item.name.clone());
+    // A native or custom call is written as the model made it, so the name and arguments the
+    // SDK shows for it are filled in again.
+    let payload = match raw.get("type").and_then(Value::as_str) {
+        Some("custom_tool_call") => Some(["input", "input"]),
+        Some("shell_call" | "local_shell_call" | "computer_call") => Some(["action", "action"]),
+        Some("apply_patch_call") => Some(["operation", "operations"]),
+        _ => None,
+    };
+    if let Some(keys) = payload {
+        if raw_item.name.is_empty() {
+            raw_item.name = tool_name.clone();
+        }
+        if raw_item.arguments.is_empty()
+            && let Some(value) = keys.iter().find_map(|key| raw.get(*key))
+        {
+            raw_item.arguments = match value {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+        }
+    }
     Ok(ToolApprovalItem {
         agent: agent_identity_of(value.get("agent"))
             .unwrap_or_else(|| agent_name_of(value.get("agent"))),
@@ -2230,9 +2257,6 @@ fn ownership_to_wire(state: &RunState, processed: &ProcessedResponseSnapshot) ->
             None => return None,
         }
     }
-    if used.len() != approvals.len() {
-        return None;
-    }
     // Everything the turn generated after `new_items` is either one of the approvals or a
     // tool output, which is the only other kind Python accepts in that range.
     let tail_is_valid = (processed_end..end).all(|i| {
@@ -2270,7 +2294,11 @@ fn nested_approval_owner_count_wire<'a>(
                     pending.iter().any(|p| {
                         let raw = p.get("raw_item");
                         raw.and_then(|r| r.get("call_id")).and_then(Value::as_str) == Some(call_id)
-                            && raw.and_then(|r| r.get("name")).and_then(Value::as_str) == Some(name)
+                            && raw
+                                .and_then(|r| r.get("name"))
+                                .or_else(|| p.get("tool_name"))
+                                .and_then(Value::as_str)
+                                == Some(name)
                     })
                 })
         })
@@ -2463,6 +2491,7 @@ pub(super) fn to_wire(state: &RunState, include_tracing_api_key: bool) -> Result
         ));
     }
     let generated_items: Vec<Value> = state.generated_items.iter().map(run_item_to_wire).collect();
+    let session_items: Vec<Value> = state.session_items().iter().map(run_item_to_wire).collect();
     let model_responses: Vec<Value> = state
         .model_responses
         .iter()
@@ -2607,12 +2636,12 @@ pub(super) fn to_wire(state: &RunState, include_tracing_api_key: bool) -> Result
                 if state.current_response_boundary_unproven {
                     Value::Null
                 } else {
-                    Value::from(i)
+                    Value::from(state.session_index(i))
                 }
             })
             .collect::<Vec<_>>(),
-        "generated_items": generated_items.clone(),
-        "session_items": generated_items,
+        "generated_items": generated_items,
+        "session_items": session_items,
         "current_step": current_step,
         "last_model_response": model_responses.last().cloned().unwrap_or(Value::Null),
         "last_processed_response": last_processed
@@ -2924,6 +2953,7 @@ pub(super) fn from_wire(value: &Value, version: &str) -> Result<RunState> {
         current_agent_identity: agent_identity_of(value.get("current_agent")),
         original_input: input_items(value.get("original_input")),
         generated_items,
+        resolved_approval_items: Vec::new(),
         model_responses: value
             .get("model_responses")
             .and_then(Value::as_array)
@@ -3105,10 +3135,58 @@ pub(super) fn from_wire(value: &Value, version: &str) -> Result<RunState> {
         pending.insert("response_id".into(), Value::Null);
     }
     super::nested_history::check_generated_session_indexes(value);
+    state.resolved_approval_items = resolved_approvals_from_wire(value, &state.generated_items)?;
     state.nested_history_owned_items =
         super::nested_history::ownership_from_wire(value, &state, &keep_generated)?;
     state.remove_generated_items(&keep_generated);
     Ok(state)
+}
+
+/// The decided approvals `session_items` holds beyond `generated_items`, each with the index of
+/// the generated item it comes before. Only an index map that is valid as a whole says where
+/// one belongs, and one whose call left the generated items (a handoff filter) has no place.
+fn resolved_approvals_from_wire(
+    value: &Value,
+    generated: &[RunItem],
+) -> Result<Vec<(usize, RunItem)>> {
+    let list = |key: &str| value.get(key).and_then(Value::as_array);
+    let (Some(session), Some(mapping)) = (
+        list("session_items"),
+        list("generated_session_item_indexes"),
+    ) else {
+        return Ok(Vec::new());
+    };
+    let mapped: Option<Vec<usize>> = mapping
+        .iter()
+        .map(|v| v.as_u64().map(|i| i as usize))
+        .collect();
+    let Some(mapped) = mapped
+        .filter(|m| m.len() == generated.len() && m.is_sorted_by(|a, b| a < b))
+        .filter(|m| m.last().is_none_or(|last| *last < session.len()))
+    else {
+        return Ok(Vec::new());
+    };
+    let mut resolved = Vec::new();
+    for (index, raw) in session.iter().enumerate() {
+        if raw.get("type").and_then(Value::as_str) != Some("tool_approval_item")
+            || mapped.binary_search(&index).is_ok()
+        {
+            continue;
+        }
+        let Some(item) = run_item_from_wire(raw)? else {
+            continue;
+        };
+        let before = mapped.partition_point(|i| *i < index);
+        let call = raw_call_id(raw.get("raw_item").unwrap_or(&Value::Null));
+        let called = call.is_some()
+            && generated[..before]
+                .iter()
+                .any(|i| raw_call_id(&i.to_input_item().0) == call);
+        if called {
+            resolved.push((before, item));
+        }
+    }
+    Ok(resolved)
 }
 
 fn input_items(value: Option<&Value>) -> Vec<InputItem> {

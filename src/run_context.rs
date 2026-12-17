@@ -974,30 +974,36 @@ impl Inner {
     }
 }
 
+/// The tool call an approval is for, as the model wrote it. A native or custom call travels as
+/// a `FunctionCall` whose `name`/`arguments` the SDK filled in; its own payload is the rest.
+pub(crate) fn approval_call_value(call: &crate::items::FunctionCall) -> Value {
+    let mut raw = call.to_value();
+    if let Value::Object(map) = &mut raw {
+        match map.get("type").and_then(Value::as_str) {
+            Some("custom_tool_call") => {
+                map.remove("arguments");
+            }
+            Some("shell_call" | "apply_patch_call" | "computer_call" | "local_shell_call") => {
+                map.remove("arguments");
+                map.remove("name");
+            }
+            _ => {}
+        }
+    }
+    raw
+}
+
 /// The invocation a function-tool decision binds: the call id, the tool it routes to and its
 /// arguments. Port of the `_tool_invocation_status` registration in `_apply_approval_decision`.
 /// Other tool kinds are bound by the run that raises them.
 pub(crate) fn approval_binding(
     item: &ToolApprovalItem,
 ) -> Option<(String, crate::run_state::ToolInvocationRecord)> {
-    let mut raw = item.raw_item.to_value();
-    let map = raw.as_object_mut()?;
-    let ty = map
-        .entry("type")
-        .or_insert_with(|| Value::String("function_call".into()))
-        .as_str()?
-        .to_string();
-    // A native or custom call travels as a `FunctionCall` whose `name`/`arguments` the SDK
-    // filled in; its own payload is the rest. Native calls are scoped by their tool's name.
-    let tool_name = match ty.as_str() {
-        "function_call" => None,
-        "custom_tool_call" => {
-            map.remove("arguments");
-            None
-        }
+    let raw = approval_call_value(&item.raw_item);
+    // Native calls are scoped by their tool's name.
+    let tool_name = match raw.get("type").and_then(Value::as_str)? {
+        "function_call" | "custom_tool_call" => None,
         "shell_call" | "apply_patch_call" | "computer_call" | "local_shell_call" => {
-            map.remove("arguments");
-            map.remove("name");
             Some(item.tool_name.as_str())
         }
         _ => return None,

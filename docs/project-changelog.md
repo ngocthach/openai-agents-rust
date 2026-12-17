@@ -52,8 +52,19 @@ Public API:
   `ProcessedResponseSnapshot.mcp_approval_digests`, `run_state::MCP_APPROVAL_SCHEMA_VERSION`: new
   fields/const (struct literals need `..Default::default()`). The unsupported-schema error now ends
   "The latest supported version is 1.27." as Python's does.
+- `RunState.resolved_approval_items`: new field (struct literals need `..Default::default()`);
+  `RunState::session_items()`: new.
 
 Behaviour:
+- Once an approval is decided, its item stays in its original place in `RunResult::new_items`, the
+  error run data and the saved `session_items`, as in Python (it was dropped, so code that counts
+  `new_items` after a resume sees one more item per approval). Saved `generated_items` and the model
+  input still leave it out, so the saved `session_items` can be longer than `generated_items`. A
+  handoff input filter that removes an approved call from `new_items` removes its approval with it
+  (Python keeps both), and a saved state whose response boundary could not be proven does not
+  restore decided approvals.
+- Approvals of native and custom tool calls are saved as the model's own call, without the `name`
+  and `arguments` the SDK fills in; both are filled in again on load.
 - Response and generation span usage, streamed Chat Completions response usage, saved run usage and the SQLite
   session's stored turn usage carry `cache_write_tokens_details: null` in the input token details, as the Python
   SDK does with `openai` 3.48. Streamed Anthropic and other adapter responses no longer drop the

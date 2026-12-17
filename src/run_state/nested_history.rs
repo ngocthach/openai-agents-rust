@@ -142,6 +142,7 @@ pub(super) fn ownership_to_wire(state: &RunState) -> Value {
             continue;
         };
         used[input_index] = true;
+        let index = state.session_index(index);
         refs.push(json!({"index": index, "digest": digest, "input_index": input_index}));
     }
     Value::Array(refs)
@@ -160,8 +161,8 @@ fn index_value(value: Option<&Value>) -> Option<usize> {
 /// mapping check in `_deserialize_run_state`: a malformed map is ignored with a warning rather
 /// than partially binding generated and session items.
 ///
-/// Rust keeps one item list (the session items are the generated items), so the map never
-/// changes what is restored; the check keeps the diagnostics, and the aliasing rule for
+/// Rust restores the generated items, and from the session items only the decided approvals, so
+/// the map never changes what the run continues from; the check keeps the diagnostics, and the aliasing rule for
 /// mismatched payloads, identical to Python's.
 pub(super) fn check_generated_session_indexes(wire: &Value) {
     let Some(mapping) = wire.get("generated_session_item_indexes") else {

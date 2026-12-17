@@ -66,6 +66,13 @@ pub struct RunState {
     pub original_input: Vec<InputItem>,
     /// Items generated so far.
     pub generated_items: Vec<RunItem>,
+    /// Approval items of calls already decided, each with the index into `generated_items` it
+    /// comes before. They are part of the run's public history ([`session_items`]) but not of
+    /// what the run continues from, as Python keeps them in `session_items` only.
+    ///
+    /// [`session_items`]: Self::session_items
+    #[serde(default)]
+    pub resolved_approval_items: Vec<(usize, RunItem)>,
     /// Raw model responses so far.
     pub model_responses: Vec<ModelResponse>,
     /// Usage accumulated so far.
@@ -546,6 +553,11 @@ impl RunState {
             .filter(|i| keep.get(**i).copied().unwrap_or(true))
             .map(|i| kept_before(*i))
             .collect();
+        let resolved: Vec<usize> = self
+            .resolved_approval_items
+            .iter()
+            .map(|(before, _)| kept_before(*before))
+            .collect();
         let mut index = 0;
         self.generated_items.retain(|_| {
             let kept = keep.get(index).copied().unwrap_or(true);
@@ -557,6 +569,71 @@ impl RunState {
         self.session_saved_items = session_saved_items;
         self.server_sent_items = server_sent_items;
         self.nested_history_owned_items = owned;
+        for ((before, _), moved) in self.resolved_approval_items.iter_mut().zip(resolved) {
+            *before = moved;
+        }
+    }
+
+    /// The run's public history: the generated items with the decided approvals in their
+    /// original places. Python's `session_items`.
+    pub fn session_items(&self) -> Vec<RunItem> {
+        let mut items = Vec::new();
+        let mut resolved = self.resolved_approval_items.iter().peekable();
+        for (index, item) in self.generated_items.iter().enumerate() {
+            while let Some((_, approval)) = resolved.next_if(|(before, _)| *before <= index) {
+                items.push(approval.clone());
+            }
+            items.push(item.clone());
+        }
+        items.extend(resolved.map(|(_, approval)| approval.clone()));
+        items
+    }
+
+    /// The position of `generated_items[index]` in [`session_items`](Self::session_items).
+    pub(crate) fn session_index(&self, index: usize) -> usize {
+        index
+            + self
+                .resolved_approval_items
+                .iter()
+                .take_while(|(before, _)| *before <= index)
+                .count()
+    }
+
+    /// Put a run's items in place from `placed`: each item with its index in the current
+    /// `generated_items`, or `None` for an approval an earlier pause raised. While the run is
+    /// paused, the approvals of its current turn stay in `generated_items`, as in Python.
+    pub(crate) fn place_items(&mut self, placed: Vec<(Option<usize>, RunItem)>) {
+        let paused = !self.interruptions.is_empty();
+        let mut generated = Vec::with_capacity(placed.len());
+        let mut resolved = Vec::new();
+        let mut moved = BTreeMap::new();
+        let mut in_turn = false;
+        for (source, item) in placed {
+            match source {
+                Some(index) => {
+                    in_turn |= index >= self.turn_start_index;
+                    moved.insert(index, generated.len());
+                    generated.push(item);
+                }
+                None if paused && in_turn => generated.push(item),
+                None => resolved.push((generated.len(), item)),
+            }
+        }
+        self.session_saved_items = moved
+            .range(..self.session_saved_items)
+            .map(|(_, index)| index + 1)
+            .max()
+            .unwrap_or(0);
+        self.nested_history_owned_items
+            .retain_mut(|index| match moved.get(index) {
+                Some(new) => {
+                    *index = *new;
+                    true
+                }
+                None => false,
+            });
+        self.generated_items = generated;
+        self.resolved_approval_items = resolved;
     }
 
     /// Skip the items of agents the graph rooted at `names` does not contain, as Python's
@@ -591,6 +668,8 @@ impl RunState {
                 None => true,
             })
             .collect();
+        self.resolved_approval_items
+            .retain(|(_, item)| unknown(item).is_none());
         self.remove_generated_items(&keep);
         if let Some(processed) = &mut self.last_processed_response {
             processed.new_items.retain(|item| unknown(item).is_none());
