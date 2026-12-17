@@ -912,3 +912,101 @@ async fn realtime_tool_call() {
     shape.extra("final_output", json!(text));
     shape.write();
 }
+
+/// The temperature `get_weather` reports in `chat_eval_100`, as the Python side computes it.
+fn eval_temperature(city: &str) -> u32 {
+    city.trim()
+        .to_lowercase()
+        .bytes()
+        .map(u32::from)
+        .sum::<u32>()
+        % 25
+        + 5
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct MultiplyArgs {
+    a: i64,
+    b: i64,
+}
+
+#[tokio::test]
+async fn chat_eval_100() {
+    if !enabled() {
+        return;
+    }
+    let mut shape = Shape::new("chat_eval_100");
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/parity/scenarios/live/chat_eval_100/questions.json"
+    );
+    let questions: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    // The tool definitions are the ones the Python decorator builds, byte for byte.
+    let get_weather = FunctionTool::new(
+        "get_weather",
+        "Get the current weather for a city.",
+        |_ctx, args: CityArgs| async move {
+            Ok(format!(
+                "{}: sunny, {} C",
+                args.city,
+                eval_temperature(&args.city)
+            ))
+        },
+    )
+    .with_params_json_schema(json!({
+        "properties": {"city": {"description": "The city to get the weather for", "title": "City", "type": "string"}},
+        "required": ["city"], "title": "get_weather_args", "type": "object", "additionalProperties": false
+    }));
+    let multiply = FunctionTool::new(
+        "multiply",
+        "Multiply two integers.",
+        |_ctx, args: MultiplyArgs| async move { Ok((args.a * args.b).to_string()) },
+    )
+    .with_params_json_schema(json!({
+        "properties": {
+            "a": {"description": "The first number", "title": "A", "type": "integer"},
+            "b": {"description": "The second number", "title": "B", "type": "integer"}
+        },
+        "required": ["a", "b"], "title": "multiply_args", "type": "object", "additionalProperties": false
+    }));
+    let agent = Agent::<()>::new("Assistant")
+        .with_instructions(
+            "You are a helpful assistant. Use the get_weather tool for weather questions and the \
+             multiply tool to multiply numbers; answer other questions directly without tools. \
+             Be concise.",
+        )
+        .with_model(model())
+        .with_model_settings(settings(2000))
+        .with_tool(get_weather)
+        .with_tool(multiply);
+    let answers: Vec<Value> = futures::stream::iter(&questions)
+        .map(|question| {
+            let agent = &agent;
+            async move {
+                let id = question["id"].clone();
+                match Runner::run(agent, question["question"].as_str().unwrap()).await {
+                    Ok(result) => {
+                        let mut one = Shape::new("chat_eval_100");
+                        one.result(&result);
+                        json!({
+                            "id": id,
+                            "error": null,
+                            "final_output": one.record["final_output"],
+                            "tool_calls": one.record["tool_calls"],
+                            "requests": one.record["usage"]["requests"],
+                        })
+                    }
+                    Err(error) => json!({
+                        "id": id,
+                        "error": error.to_string().chars().take(160).collect::<String>(),
+                    }),
+                }
+            }
+        })
+        .buffered(8)
+        .collect()
+        .await;
+    shape.extra("answers", json!(answers));
+    shape.write();
+}

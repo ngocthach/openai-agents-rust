@@ -20,6 +20,10 @@ bash parity/run.sh live hello             # one live scenario (real key from .en
 PARITY_MODEL=gpt-5.6-luna bash parity/run.sh live all   # every scenario under parity/scenarios/live/
 ```
 
+`chat_eval_100` runs 100 separate chats (weather, multiplication and fact questions) with one
+tool-using agent on both SDKs; `python3 parity/chat_eval_report.py --report <file.md>` then grades
+both the same way and lists where they differ (verdict, tool calls, request count).
+
 Live mode loads `OPENAI_API_KEY` from the repo's `.env` inside the runner only, uses
 `PARITY_MODEL` (default `gpt-6-luna`) and `max_output_tokens` 2000 per call in most scenarios, and runs the
 Rust tests one at a time. Results land in `parity/out/live/<scenario>/`: `py.json` and

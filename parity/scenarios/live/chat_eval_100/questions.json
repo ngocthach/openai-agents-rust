@@ -1,0 +1,672 @@
+[
+ {
+  "id": "w01",
+  "category": "weather",
+  "question": "What's the weather in Tokyo?",
+  "city": "Tokyo"
+ },
+ {
+  "id": "w02",
+  "category": "weather",
+  "question": "How is the weather in Paris today?",
+  "city": "Paris"
+ },
+ {
+  "id": "w03",
+  "category": "weather",
+  "question": "Is it warm in London right now?",
+  "city": "London"
+ },
+ {
+  "id": "w04",
+  "category": "weather",
+  "question": "Tell me the current temperature in Berlin.",
+  "city": "Berlin"
+ },
+ {
+  "id": "w05",
+  "category": "weather",
+  "question": "Weather report for Madrid, please.",
+  "city": "Madrid"
+ },
+ {
+  "id": "w06",
+  "category": "weather",
+  "question": "What's the weather in Rome?",
+  "city": "Rome"
+ },
+ {
+  "id": "w07",
+  "category": "weather",
+  "question": "How is the weather in Lisbon today?",
+  "city": "Lisbon"
+ },
+ {
+  "id": "w08",
+  "category": "weather",
+  "question": "Is it warm in Vienna right now?",
+  "city": "Vienna"
+ },
+ {
+  "id": "w09",
+  "category": "weather",
+  "question": "Tell me the current temperature in Prague.",
+  "city": "Prague"
+ },
+ {
+  "id": "w10",
+  "category": "weather",
+  "question": "Weather report for Warsaw, please.",
+  "city": "Warsaw"
+ },
+ {
+  "id": "w11",
+  "category": "weather",
+  "question": "What's the weather in Oslo?",
+  "city": "Oslo"
+ },
+ {
+  "id": "w12",
+  "category": "weather",
+  "question": "How is the weather in Stockholm today?",
+  "city": "Stockholm"
+ },
+ {
+  "id": "w13",
+  "category": "weather",
+  "question": "Is it warm in Helsinki right now?",
+  "city": "Helsinki"
+ },
+ {
+  "id": "w14",
+  "category": "weather",
+  "question": "Tell me the current temperature in Dublin.",
+  "city": "Dublin"
+ },
+ {
+  "id": "w15",
+  "category": "weather",
+  "question": "Weather report for Athens, please.",
+  "city": "Athens"
+ },
+ {
+  "id": "w16",
+  "category": "weather",
+  "question": "What's the weather in Cairo?",
+  "city": "Cairo"
+ },
+ {
+  "id": "w17",
+  "category": "weather",
+  "question": "How is the weather in Nairobi today?",
+  "city": "Nairobi"
+ },
+ {
+  "id": "w18",
+  "category": "weather",
+  "question": "Is it warm in Lagos right now?",
+  "city": "Lagos"
+ },
+ {
+  "id": "w19",
+  "category": "weather",
+  "question": "Tell me the current temperature in Mumbai.",
+  "city": "Mumbai"
+ },
+ {
+  "id": "w20",
+  "category": "weather",
+  "question": "Weather report for Delhi, please.",
+  "city": "Delhi"
+ },
+ {
+  "id": "w21",
+  "category": "weather",
+  "question": "What's the weather in Bangkok?",
+  "city": "Bangkok"
+ },
+ {
+  "id": "w22",
+  "category": "weather",
+  "question": "How is the weather in Hanoi today?",
+  "city": "Hanoi"
+ },
+ {
+  "id": "w23",
+  "category": "weather",
+  "question": "Is it warm in Seoul right now?",
+  "city": "Seoul"
+ },
+ {
+  "id": "w24",
+  "category": "weather",
+  "question": "Tell me the current temperature in Beijing.",
+  "city": "Beijing"
+ },
+ {
+  "id": "w25",
+  "category": "weather",
+  "question": "Weather report for Sydney, please.",
+  "city": "Sydney"
+ },
+ {
+  "id": "w26",
+  "category": "weather",
+  "question": "What's the weather in Toronto?",
+  "city": "Toronto"
+ },
+ {
+  "id": "w27",
+  "category": "weather",
+  "question": "How is the weather in Chicago today?",
+  "city": "Chicago"
+ },
+ {
+  "id": "w28",
+  "category": "weather",
+  "question": "Is it warm in Denver right now?",
+  "city": "Denver"
+ },
+ {
+  "id": "w29",
+  "category": "weather",
+  "question": "Tell me the current temperature in Boston.",
+  "city": "Boston"
+ },
+ {
+  "id": "w30",
+  "category": "weather",
+  "question": "Weather report for Miami, please.",
+  "city": "Miami"
+ },
+ {
+  "id": "w31",
+  "category": "weather",
+  "question": "What's the weather in Lima?",
+  "city": "Lima"
+ },
+ {
+  "id": "w32",
+  "category": "weather",
+  "question": "How is the weather in Bogota today?",
+  "city": "Bogota"
+ },
+ {
+  "id": "w33",
+  "category": "weather",
+  "question": "Is it warm in Santiago right now?",
+  "city": "Santiago"
+ },
+ {
+  "id": "w34",
+  "category": "weather",
+  "question": "Tell me the current temperature in Havana.",
+  "city": "Havana"
+ },
+ {
+  "id": "w35",
+  "category": "weather",
+  "question": "Weather report for Reykjavik, please.",
+  "city": "Reykjavik"
+ },
+ {
+  "id": "m01",
+  "category": "multiply",
+  "question": "What is 37 times 41?",
+  "a": 37,
+  "b": 41,
+  "product": 1517
+ },
+ {
+  "id": "m02",
+  "category": "multiply",
+  "question": "Multiply 12 by 13.",
+  "a": 12,
+  "b": 13,
+  "product": 156
+ },
+ {
+  "id": "m03",
+  "category": "multiply",
+  "question": "Compute 125 x 8.",
+  "a": 125,
+  "b": 8,
+  "product": 1000
+ },
+ {
+  "id": "m04",
+  "category": "multiply",
+  "question": "How much is 99 multiplied by 99?",
+  "a": 99,
+  "b": 99,
+  "product": 9801
+ },
+ {
+  "id": "m05",
+  "category": "multiply",
+  "question": "What do you get when you multiply 64 and 27?",
+  "a": 64,
+  "b": 27,
+  "product": 1728
+ },
+ {
+  "id": "m06",
+  "category": "multiply",
+  "question": "What is 318 times 7?",
+  "a": 318,
+  "b": 7,
+  "product": 2226
+ },
+ {
+  "id": "m07",
+  "category": "multiply",
+  "question": "Multiply 45 by 45.",
+  "a": 45,
+  "b": 45,
+  "product": 2025
+ },
+ {
+  "id": "m08",
+  "category": "multiply",
+  "question": "Compute 250 x 16.",
+  "a": 250,
+  "b": 16,
+  "product": 4000
+ },
+ {
+  "id": "m09",
+  "category": "multiply",
+  "question": "How much is 73 multiplied by 19?",
+  "a": 73,
+  "b": 19,
+  "product": 1387
+ },
+ {
+  "id": "m10",
+  "category": "multiply",
+  "question": "What do you get when you multiply 88 and 11?",
+  "a": 88,
+  "b": 11,
+  "product": 968
+ },
+ {
+  "id": "m11",
+  "category": "multiply",
+  "question": "What is 456 times 3?",
+  "a": 456,
+  "b": 3,
+  "product": 1368
+ },
+ {
+  "id": "m12",
+  "category": "multiply",
+  "question": "Multiply 21 by 34.",
+  "a": 21,
+  "b": 34,
+  "product": 714
+ },
+ {
+  "id": "m13",
+  "category": "multiply",
+  "question": "Compute 17 x 23.",
+  "a": 17,
+  "b": 23,
+  "product": 391
+ },
+ {
+  "id": "m14",
+  "category": "multiply",
+  "question": "How much is 144 multiplied by 12?",
+  "a": 144,
+  "b": 12,
+  "product": 1728
+ },
+ {
+  "id": "m15",
+  "category": "multiply",
+  "question": "What do you get when you multiply 303 and 9?",
+  "a": 303,
+  "b": 9,
+  "product": 2727
+ },
+ {
+  "id": "m16",
+  "category": "multiply",
+  "question": "What is 55 times 66?",
+  "a": 55,
+  "b": 66,
+  "product": 3630
+ },
+ {
+  "id": "m17",
+  "category": "multiply",
+  "question": "Multiply 81 by 79.",
+  "a": 81,
+  "b": 79,
+  "product": 6399
+ },
+ {
+  "id": "m18",
+  "category": "multiply",
+  "question": "Compute 222 x 5.",
+  "a": 222,
+  "b": 5,
+  "product": 1110
+ },
+ {
+  "id": "m19",
+  "category": "multiply",
+  "question": "How much is 36 multiplied by 48?",
+  "a": 36,
+  "b": 48,
+  "product": 1728
+ },
+ {
+  "id": "m20",
+  "category": "multiply",
+  "question": "What do you get when you multiply 19 and 19?",
+  "a": 19,
+  "b": 19,
+  "product": 361
+ },
+ {
+  "id": "m21",
+  "category": "multiply",
+  "question": "What is 512 times 4?",
+  "a": 512,
+  "b": 4,
+  "product": 2048
+ },
+ {
+  "id": "m22",
+  "category": "multiply",
+  "question": "Multiply 67 by 89.",
+  "a": 67,
+  "b": 89,
+  "product": 5963
+ },
+ {
+  "id": "m23",
+  "category": "multiply",
+  "question": "Compute 14 x 15.",
+  "a": 14,
+  "b": 15,
+  "product": 210
+ },
+ {
+  "id": "m24",
+  "category": "multiply",
+  "question": "How much is 707 multiplied by 6?",
+  "a": 707,
+  "b": 6,
+  "product": 4242
+ },
+ {
+  "id": "m25",
+  "category": "multiply",
+  "question": "What do you get when you multiply 28 and 31?",
+  "a": 28,
+  "b": 31,
+  "product": 868
+ },
+ {
+  "id": "m26",
+  "category": "multiply",
+  "question": "What is 93 times 47?",
+  "a": 93,
+  "b": 47,
+  "product": 4371
+ },
+ {
+  "id": "m27",
+  "category": "multiply",
+  "question": "Multiply 160 by 25.",
+  "a": 160,
+  "b": 25,
+  "product": 4000
+ },
+ {
+  "id": "m28",
+  "category": "multiply",
+  "question": "Compute 11 x 111.",
+  "a": 11,
+  "b": 111,
+  "product": 1221
+ },
+ {
+  "id": "m29",
+  "category": "multiply",
+  "question": "How much is 42 multiplied by 58?",
+  "a": 42,
+  "b": 58,
+  "product": 2436
+ },
+ {
+  "id": "m30",
+  "category": "multiply",
+  "question": "What do you get when you multiply 76 and 54?",
+  "a": 76,
+  "b": 54,
+  "product": 4104
+ },
+ {
+  "id": "m31",
+  "category": "multiply",
+  "question": "What is 39 times 61?",
+  "a": 39,
+  "b": 61,
+  "product": 2379
+ },
+ {
+  "id": "m32",
+  "category": "multiply",
+  "question": "Multiply 84 by 26.",
+  "a": 84,
+  "b": 26,
+  "product": 2184
+ },
+ {
+  "id": "m33",
+  "category": "multiply",
+  "question": "Compute 123 x 9.",
+  "a": 123,
+  "b": 9,
+  "product": 1107
+ },
+ {
+  "id": "m34",
+  "category": "multiply",
+  "question": "How much is 57 multiplied by 77?",
+  "a": 57,
+  "b": 77,
+  "product": 4389
+ },
+ {
+  "id": "m35",
+  "category": "multiply",
+  "question": "What do you get when you multiply 96 and 104?",
+  "a": 96,
+  "b": 104,
+  "product": 9984
+ },
+ {
+  "id": "f01",
+  "category": "fact",
+  "question": "What is the capital of France? Answer in one word.",
+  "keyword": "Paris"
+ },
+ {
+  "id": "f02",
+  "category": "fact",
+  "question": "What is the capital of Japan? Answer in one word.",
+  "keyword": "Tokyo"
+ },
+ {
+  "id": "f03",
+  "category": "fact",
+  "question": "What is the capital of Italy? Answer in one word.",
+  "keyword": "Rome"
+ },
+ {
+  "id": "f04",
+  "category": "fact",
+  "question": "What is the capital of Vietnam? Answer in one word.",
+  "keyword": "Hanoi"
+ },
+ {
+  "id": "f05",
+  "category": "fact",
+  "question": "What is the capital of Canada? Answer in one word.",
+  "keyword": "Ottawa"
+ },
+ {
+  "id": "f06",
+  "category": "fact",
+  "question": "What is the capital of Australia? Answer in one word.",
+  "keyword": "Canberra"
+ },
+ {
+  "id": "f07",
+  "category": "fact",
+  "question": "Which planet is known as the Red Planet? Answer in one word.",
+  "keyword": "Mars"
+ },
+ {
+  "id": "f08",
+  "category": "fact",
+  "question": "What is the largest planet in our solar system? Answer in one word.",
+  "keyword": "Jupiter"
+ },
+ {
+  "id": "f09",
+  "category": "fact",
+  "question": "What gas do plants absorb from the air for photosynthesis? Give the common name.",
+  "keyword": "carbon dioxide"
+ },
+ {
+  "id": "f10",
+  "category": "fact",
+  "question": "What is the chemical symbol for gold?",
+  "keyword": "Au"
+ },
+ {
+  "id": "f11",
+  "category": "fact",
+  "question": "What is the chemical symbol for sodium?",
+  "keyword": "Na"
+ },
+ {
+  "id": "f12",
+  "category": "fact",
+  "question": "How many continents are there? Answer with a number.",
+  "keyword": "7"
+ },
+ {
+  "id": "f13",
+  "category": "fact",
+  "question": "How many days are in a leap year? Answer with a number.",
+  "keyword": "366"
+ },
+ {
+  "id": "f14",
+  "category": "fact",
+  "question": "How many sides does a hexagon have? Answer with a number.",
+  "keyword": "6"
+ },
+ {
+  "id": "f15",
+  "category": "fact",
+  "question": "What is the boiling point of water at sea level in Celsius? Answer with a number.",
+  "keyword": "100"
+ },
+ {
+  "id": "f16",
+  "category": "fact",
+  "question": "Who wrote 'Romeo and Juliet'? Give the surname.",
+  "keyword": "Shakespeare"
+ },
+ {
+  "id": "f17",
+  "category": "fact",
+  "question": "Who painted the Mona Lisa? Give the full name.",
+  "keyword": "Leonardo"
+ },
+ {
+  "id": "f18",
+  "category": "fact",
+  "question": "Which ocean is the largest? Answer in one word.",
+  "keyword": "Pacific"
+ },
+ {
+  "id": "f19",
+  "category": "fact",
+  "question": "What is the longest river in Africa? Answer in one word.",
+  "keyword": "Nile"
+ },
+ {
+  "id": "f20",
+  "category": "fact",
+  "question": "What is the tallest mountain on Earth? Answer with its name.",
+  "keyword": "Everest"
+ },
+ {
+  "id": "f21",
+  "category": "fact",
+  "question": "What is the square root of 81? Answer with a number.",
+  "keyword": "9"
+ },
+ {
+  "id": "f22",
+  "category": "fact",
+  "question": "What is the freezing point of water in Fahrenheit? Answer with a number.",
+  "keyword": "32"
+ },
+ {
+  "id": "f23",
+  "category": "fact",
+  "question": "Which programming language is the Rust compiler mostly written in? Answer in one word.",
+  "keyword": "Rust"
+ },
+ {
+  "id": "f24",
+  "category": "fact",
+  "question": "What does CPU stand for?",
+  "keyword": "Central Processing Unit"
+ },
+ {
+  "id": "f25",
+  "category": "fact",
+  "question": "What does HTML stand for?",
+  "keyword": "HyperText Markup Language"
+ },
+ {
+  "id": "f26",
+  "category": "fact",
+  "question": "What is the opposite of 'cold'? Answer in one word.",
+  "keyword": "hot"
+ },
+ {
+  "id": "f27",
+  "category": "fact",
+  "question": "Translate 'thank you' into Spanish.",
+  "keyword": "gracias"
+ },
+ {
+  "id": "f28",
+  "category": "fact",
+  "question": "Translate 'hello' into French.",
+  "keyword": "bonjour"
+ },
+ {
+  "id": "f29",
+  "category": "fact",
+  "question": "What color do you get by mixing blue and yellow? Answer in one word.",
+  "keyword": "green"
+ },
+ {
+  "id": "f30",
+  "category": "fact",
+  "question": "How many minutes are in an hour? Answer with a number.",
+  "keyword": "60"
+ }
+]
