@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased (sync with Python openai-agents 0.27.0 and main at `3a97a1294`)
+## 0.27.0 (2026-12-18, sync with Python openai-agents 0.27.0 and main at `3a97a1294`)
+
+The version jumps from 0.24.4 to 0.27.0 to match the Python SDK release it syncs with; the
+changes below break the 0.24 API.
 
 Ports the 187 upstream commits from 0.24.0 (`cd26bbbc5`) to `3a97a1294` that touch the SDK; each
 is listed with its Rust counterpart (105 ported, 32 already present, 3 superseded) or why it

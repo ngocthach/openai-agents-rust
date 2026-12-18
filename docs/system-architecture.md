@@ -1,6 +1,6 @@
 # System architecture
 
-Last updated: 2026-10-29. Port of `openai-agents` (Python) 0.24.0.
+Last updated: 2026-12-18. Port of `openai-agents` (Python) 0.27.0 (main at `3a97a1294`).
 
 ## Layers
 
